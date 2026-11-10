@@ -1,0 +1,13 @@
+{
+  "name": "CRIB - rent direct",
+  "short_name": "CRIB",
+  "description": "Find a home and contact landlords directly.",
+  "start_url": "/#/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#F5F8F5",
+  "theme_color": "#12372B",
+  "icons": [
+    { "src": "/icon.svg", "sizes": "any 192x192 512x512", "type": "image/svg+xml", "purpose": "any maskable" }
+  ]
+}

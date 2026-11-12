@@ -351,3 +351,11 @@ nav .logo i{color:#75D0A1}nav a:hover{color:#9BE0B9}
 :root[data-theme="dark"] .skeleton{background:linear-gradient(100deg,#27372b 20%,#344b39 40%,#27372b 60%);background-size:200% 100%}
 :root[data-theme="dark"] .gallery-stage{background:#1C2B20}
 :root[data-theme="dark"] button.danger{background:#4A2526;color:#FDA29A;border-color:#774143}
+/* Legal placeholder pages and their footer links. */
+.site-footer{display:flex;justify-content:space-between;align-items:center;gap:1rem;max-width:1200px;margin:3rem auto 0;padding:1.5rem clamp(1rem,4vw,2rem);border-top:1px solid var(--line,#dce5df);color:var(--muted,#53645a);font-size:.9rem}
+.site-footer nav{display:flex;gap:1rem;flex-wrap:wrap;min-height:0;padding:0;background:transparent;color:inherit;position:static}
+.legal-page{max-width:800px;margin:clamp(1.5rem,5vw,4rem) auto;padding:clamp(1rem,4vw,2rem);background:var(--panel,#fff);border:1px solid var(--line,#dce5df);border-radius:1.25rem}
+.legal-page h1{font-size:clamp(2rem,6vw,3rem)}
+.legal-page h2{margin-top:2rem;font-size:1.2rem}
+.legal-page p{line-height:1.7}
+@media(max-width:600px){.site-footer{align-items:flex-start;flex-direction:column}}

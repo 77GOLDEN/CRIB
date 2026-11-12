@@ -65,7 +65,7 @@ CREATE TABLE IF NOT EXISTS verification_submissions (
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   doc_type TEXT NOT NULL,
   file_path TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected')),
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','verified','rejected')),
   submitted_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   reviewed_at TIMESTAMPTZ,
   reviewer_note TEXT NOT NULL DEFAULT ''

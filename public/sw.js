@@ -1,4 +1,4 @@
-const CACHE_NAME = 'crib-shell-v8';
+const CACHE_NAME = 'crib-shell-v10';
 const APP_FILES = ['/', '/styles.css', '/app.js', '/manifest.webmanifest', '/icon.svg'];
 
 self.addEventListener('install', event => {

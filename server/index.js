@@ -1,6 +1,7 @@
 const express = require('express'), path = require('path'), fs = require('fs');
 const bcrypt = require('bcryptjs'), jwt = require('jsonwebtoken'), multer = require('multer');
 const db = require('./db');
+const { matchesFilters, sortOrder, uploadSignatureMatches } = require('./helpers');
 
 // Load local development settings without requiring an additional package.
 const envFile = path.join(__dirname, '..', '.env');
@@ -13,7 +14,8 @@ if (fs.existsSync(envFile)) {
   }
 }
 
-const SECRET = process.env.JWT_SECRET || 'dev-secret-change-me';
+const SECRET = process.env.JWT_SECRET;
+if (!SECRET || SECRET.length < 32) throw new Error('Set JWT_SECRET to a random value of at least 32 characters before starting CRIB.');
 const PORT = process.env.PORT || 3000;
 const UP = path.join(__dirname, '..', 'uploads');
 const VERIFY_UP = path.join(UP, 'verification');
@@ -38,14 +40,62 @@ const proofUpload = multer({
 
 const app = express();
 app.use(express.json());
+const sessionCookie = { httpOnly: true, sameSite: 'strict', secure: process.env.NODE_ENV === 'production', path: '/api', maxAge: 7 * 24 * 60 * 60 * 1000 };
+const setSession = (res, user) => res.cookie('crib_session', sign(user), sessionCookie).json({ user });
+app.use('/api', (req, res, next) => {
+  if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return next();
+  const origin = req.get('origin');
+  if (origin) {
+    try { if (new URL(origin).host.toLowerCase() !== req.get('host').toLowerCase()) return res.status(403).json({ error: 'Cross-origin request rejected' }); }
+    catch { return res.status(403).json({ error: 'Invalid request origin' }); }
+  }
+  next();
+});
+const createRateLimiter = (max, windowMs) => {
+  const attempts = new Map();
+  const cleanup = setInterval(() => { const now = Date.now(); for (const [ip, entry] of attempts) if (entry.resetAt <= now) attempts.delete(ip); }, windowMs).unref();
+  return (req, res, next) => {
+    const now = Date.now(), key = req.ip || req.socket.remoteAddress || 'unknown';
+    let entry = attempts.get(key);
+    if (!entry || entry.resetAt <= now) { entry = { count: 0, resetAt: now + windowMs }; attempts.set(key, entry); }
+    entry.count++;
+    if (entry.count > max) { res.set('Retry-After', String(Math.ceil((entry.resetAt - now) / 1000))); return res.status(429).json({ error: 'Too many attempts. Please try again later.' }); }
+    next();
+  };
+};
+const registerRateLimit = createRateLimiter(5, 15 * 60 * 1000);
+const loginRateLimit = createRateLimiter(10, 15 * 60 * 1000);
 app.use('/uploads/verification', (q, res) => res.status(403).json({ error: 'Verification documents are private' }));
 app.use('/uploads', express.static(UP));
 app.use(express.static(path.join(__dirname, '..', 'public')));
 
+const validateUploadedFiles = (req, res, next) => {
+  const files = req.files ? Object.values(req.files).flat() : req.file ? [req.file] : [];
+  let invalid = false;
+  for (const file of files) {
+    const fd = fs.openSync(file.path, 'r'), header = Buffer.alloc(16);
+    try { fs.readSync(fd, header, 0, header.length, 0); } finally { fs.closeSync(fd); }
+    if (!uploadSignatureMatches(header, file.mimetype, file.fieldname)) invalid = true;
+  }
+  if (!invalid) return next();
+  for (const file of files) { try { fs.unlinkSync(file.path); } catch {} }
+  return res.status(400).json({ error: 'One or more uploaded files do not match their file type.' });
+};
+
 const wrap = fn => (req, res) => { try { fn(req, res); } catch (e) { console.error(e); res.status(500).json({ error: 'Server error' }); } };
-const bearer = req => (req.headers.authorization || '').replace('Bearer ', '');
+const bearer = req => {
+  const authorization = req.headers.authorization || '';
+  if (authorization.startsWith('Bearer ')) return authorization.slice(7);
+  const cookie = (req.headers.cookie || '').split(';').map(part => part.trim()).find(part => part.startsWith('crib_session='));
+  try { return cookie ? decodeURIComponent(cookie.slice('crib_session='.length)) : ''; } catch { return ''; }
+};
 const auth = role => (req, res, next) => {
-  try { req.user = jwt.verify(bearer(req), SECRET); } catch { return res.status(401).json({ error: 'Please log in' }); }
+  const token = bearer(req);
+  try { req.user = jwt.verify(token, SECRET); } catch { return res.status(401).json({ error: 'Please log in' }); }
+  if ((req.headers.authorization || '').startsWith('Bearer ')) {
+    res.cookie('crib_session', token, sessionCookie);
+    res.set('X-CRIB-Session-Migrated', '1');
+  }
   if (role && req.user.role !== role) return res.status(403).json({ error: 'Not allowed for your account type' });
   next();
 };
@@ -56,16 +106,6 @@ const adminAuth = (req, res, next) => {
 };
 const sign = u => jwt.sign({ id: u.id, role: u.role, name: u.name }, SECRET, { expiresIn: '7d' });
 const parse = l => ({ ...l, images: JSON.parse(l.images || '[]'), videos: JSON.parse(l.videos_json || '[]'), details: JSON.parse(l.details_json || '{}') });
-const matchesFilters = (f,l) => {
-  if(f.city&&!String(l.city||'').toLowerCase().includes(String(f.city).toLowerCase()))return false;
-  if(f.q&&![l.title,l.area,l.description].join(' ').toLowerCase().includes(String(f.q).toLowerCase()))return false;
-  if(f.type&&String(l.type).toLowerCase()!==String(f.type).toLowerCase())return false;
-  if(f.max&&l.price>+f.max)return false;
-  if(f.beds&&l.bedrooms<+f.beds)return false;
-  const details=l.details||(()=>{try{return JSON.parse(l.details_json||'{}')}catch{return {}}})();
-  for(const key of ['power','water','internet','security','flooding','noise'])if(f[key]&&!String(details[key]||'').toLowerCase().includes(String(f[key]).toLowerCase()))return false;
-  return true;
-};
 const notifyListingMatches = listing => {
   if (!process.env.ALERT_WEBHOOK_URL || typeof fetch !== 'function') return;
   const subscribers = db.prepare(`SELECT s.name,s.filters_json,u.email,u.phone FROM saved_searches s JOIN users u ON u.id=s.user_id`).all();
@@ -131,7 +171,7 @@ app.post('/api/me/tenant-profile', auth('tenant'), wrap((req, res) => {
 }));
 app.get('/api/me/verification', auth(), wrap((req, res) => res.json(db.prepare(`SELECT id,doc_type,status,submitted_at,reviewed_at,reviewer_note
   FROM verification_submissions WHERE user_id=? ORDER BY id DESC`).all(req.user.id))));
-app.post('/api/me/verification', auth(), proofUpload.single('document'), wrap((req, res) => {
+app.post('/api/me/verification', auth(), proofUpload.single('document'), validateUploadedFiles, wrap((req, res) => {
   if (!req.file) return res.status(400).json({ error: 'Choose a PDF or image file' });
   const allowed = req.user.role === 'landlord' ? ['utility_bill','title_document','identity'] : ['identity','employment','reference'];
   const docType = String(req.body.doc_type || '');
@@ -170,7 +210,7 @@ app.patch('/api/admin/reports/:id', adminAuth, wrap((req, res) => {
 }));
 
 // ---- Auth
-app.post('/api/auth/register', wrap((req, res) => {
+app.post('/api/auth/register', registerRateLimit, wrap((req, res) => {
   const { name, email, phone, password, role } = req.body;
   if (!name || !email || !password || password.length < 8 || !['tenant', 'landlord'].includes(role))
     return res.status(400).json({ error: 'Fill every field. Password needs 8+ characters.' });
@@ -179,14 +219,15 @@ app.post('/api/auth/register', wrap((req, res) => {
   const r = db.prepare('INSERT INTO users(name,email,phone,password,role) VALUES(?,?,?,?,?)')
     .run(name, email.toLowerCase(), phone || '', bcrypt.hashSync(password, 10), role);
   const user = { id: r.lastInsertRowid, name, role };
-  res.json({ token: sign(user), user });
+  setSession(res, user);
 }));
-app.post('/api/auth/login', wrap((req, res) => {
+app.post('/api/auth/login', loginRateLimit, wrap((req, res) => {
   const u = db.prepare('SELECT * FROM users WHERE email=?').get((req.body.email || '').toLowerCase());
   if (!u || !bcrypt.compareSync(req.body.password || '', u.password)) return res.status(401).json({ error: 'Wrong email or password' });
   const user = { id: u.id, name: u.name, role: u.role };
-  res.json({ token: sign(user), user });
+  setSession(res, user);
 }));
+app.post('/api/auth/logout', (req, res) => res.clearCookie('crib_session', { httpOnly: true, sameSite: 'strict', secure: process.env.NODE_ENV === 'production', path: '/api' }).json({ ok: true }));
 
 // ---- Listings (public search)
 app.get('/api/listings', wrap((req, res) => {
@@ -202,7 +243,7 @@ app.get('/api/listings', wrap((req, res) => {
     sql += ` AND json_extract(l.details_json,'$.${key}') LIKE ?`; a.push(`%${req.query[key]}%`);
   }
   const sort = ['newest', 'price_asc', 'price_desc'].includes(req.query.sort) ? req.query.sort : 'newest';
-  const order = sort === 'price_asc' ? 'l.price ASC,l.id DESC' : sort === 'price_desc' ? 'l.price DESC,l.id DESC' : 'u.verified DESC,l.id DESC';
+  const order = sortOrder(sort);
   const requestedLimit = Number.parseInt(req.query.limit, 10);
   const limit = Number.isFinite(requestedLimit) ? Math.min(60, Math.max(1, requestedLimit)) : 60;
   const requestedOffset = Number.parseInt(req.query.offset, 10);
@@ -231,7 +272,7 @@ app.get('/api/my/landlord-metrics', auth('landlord'), wrap((req,res)=>{
   const rows=db.prepare('SELECT monthly_rent FROM tenancies WHERE landlord_id=?').all(req.user.id);
   res.json({confirmed_tenancies:rows.length,annual_rent:rows.reduce((sum,r)=>sum+r.monthly_rent*12,0),estimated_agent_fees_avoided:Math.round(rows.reduce((sum,r)=>sum+r.monthly_rent*12*rate,0)),agent_fee_rate:rate,listing_fee:Number(process.env.LISTING_FEE||0)});
 }));
-app.post('/api/listings', auth('landlord'), upload.fields([{ name: 'images', maxCount: 6 }, { name: 'videos', maxCount: 1 }]), wrap((req, res) => {
+app.post('/api/listings', auth('landlord'), upload.fields([{ name: 'images', maxCount: 6 }, { name: 'videos', maxCount: 1 }]), validateUploadedFiles, wrap((req, res) => {
   const b = req.body;
   if (!b.title || !(+b.price > 0)) return res.status(400).json({ error: 'Title and a valid price are required' });
   const files = req.files || {}, imgs = (files.images || []).map(f => '/uploads/' + f.filename), videos = (files.videos || []).map(f => '/uploads/' + f.filename);

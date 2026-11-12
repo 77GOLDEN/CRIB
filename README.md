@@ -19,13 +19,14 @@ Flow: landlord signs up -> publishes listing -> tenant searches -> logs in (unlo
 ## Run
 ```
 npm install
-cp .env.example .env   # set JWT_SECRET, CURRENCY
-JWT_SECRET=your-secret npm start    # http://localhost:3000
+cp .env.example .env   # set JWT_SECRET and CURRENCY; JWT_SECRET must be at least 32 characters
+# Generate a secret with: node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+npm start    # http://localhost:3000
 ```
 
 ## Trust, scheduling, and local details
 
-CRIB now includes private landlord/tenant proof submissions and an admin review queue at `/#/admin`. Set `ADMIN_KEY` in `.env`, open that page, and use the key to review documents and scam reports. Documents are served only through the authenticated admin endpoint. The server applies additive SQLite migrations when it starts; restart the server after updating code.
+CRIB uses an HttpOnly, same-site session cookie, checks request origins on API writes, and limits login attempts to 10 and registration attempts to 5 per IP per 15 minutes. These limits are held in memory, so use a shared rate-limit store when running multiple server instances. Private landlord/tenant proof submissions and an admin review queue are available at `/#/admin`; set `ADMIN_KEY` in `.env` to review documents and scam reports. The "documents reviewed" badge reflects a manual CRIB review and does not independently prove ownership. The server applies additive SQLite migrations when it starts; restart it after updating code.
 
 Set `AGENT_FEE_RATE` to the reference agent fee used for the dashboard's illustrative savings estimate (`0.10` by default), and `LISTING_FEE=0` for free listings. Landlords can publish viewing slots; tenants book them from listing pages. Confirming a tenancy from its conversation creates a printable agreement and a rent ledger. Payments are recorded manually by the landlord and produce printable receipt references; CRIB does not collect money.
 
@@ -34,7 +35,6 @@ Saved searches always create in-app alerts. To send email, SMS, or WhatsApp aler
 The app can be installed as a PWA. Listing photos are resized and compressed in the browser; landlords can add one MP4/WebM walkthrough. Verification files are private and limited to PDF/image uploads.
 
 ## Production follow-up
-Before handling real identity documents or payments, add a secure deployment with HTTPS, rate limiting,
-backups, and a retention policy for verification files. CRIB's admin review is a manual trust signal;
+Before handling real identity documents or payments, deploy with HTTPS, a shared rate-limit store if running multiple instances, backups, and a retention policy for verification files. CRIB's admin review is a manual trust signal;
 it does not independently validate title documents or identity. Payments, escrow, and tenant/landlord
 identity checks still require trusted providers and a review process.

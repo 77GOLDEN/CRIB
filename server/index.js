@@ -1,21 +1,17 @@
+require('dotenv').config({ path: require('path').join(__dirname, '..', '.env') });
 const express = require('express'), path = require('path'), fs = require('fs');
 const bcrypt = require('bcryptjs'), jwt = require('jsonwebtoken'), multer = require('multer');
+const helmet = require('helmet'), compression = require('compression');
+const rateLimit = require('express-rate-limit');
 const db = require('./db');
 const { matchesFilters, sortOrder, uploadSignatureMatches } = require('./helpers');
 
-// Load local development settings without requiring an additional package.
-const envFile = path.join(__dirname, '..', '.env');
-if (fs.existsSync(envFile)) {
-  for (const line of fs.readFileSync(envFile, 'utf8').split(/\r?\n/)) {
-    const entry = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/);
-    if (!entry || Object.prototype.hasOwnProperty.call(process.env, entry[1])) continue;
-    const value = entry[2].replace(/^(['"])(.*)\1$/, '$2');
-    process.env[entry[1]] = value;
-  }
-}
-
 const SECRET = process.env.JWT_SECRET;
-if (!SECRET || SECRET.length < 32) throw new Error('Set JWT_SECRET to a random value of at least 32 characters before starting CRIB.');
+if (process.env.NODE_ENV === 'production' && (!SECRET || SECRET.length < 32)) {
+  console.error('Production requires JWT_SECRET to be at least 32 characters long.');
+  process.exit(1);
+}
+if (!SECRET) throw new Error('Set JWT_SECRET before starting CRIB.');
 const PORT = process.env.PORT || 3000;
 const UP = path.join(__dirname, '..', 'uploads');
 const VERIFY_UP = path.join(UP, 'verification');
@@ -39,7 +35,13 @@ const proofUpload = multer({
 });
 
 const app = express();
-app.use(express.json());
+app.set('trust proxy', 1);
+app.use(compression());
+app.use(helmet({ contentSecurityPolicy: process.env.NODE_ENV === 'production' ? { directives: {
+  defaultSrc: ["'self'"], scriptSrc: ["'self'"], styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
+  fontSrc: ["'self'", 'https://fonts.gstatic.com'], imgSrc: ["'self'", 'data:', 'https://res.cloudinary.com'],
+} } : false }));
+app.use(express.json({ limit: '50kb' }));
 const sessionCookie = { httpOnly: true, sameSite: 'strict', secure: process.env.NODE_ENV === 'production', path: '/api', maxAge: 7 * 24 * 60 * 60 * 1000 };
 const setSession = (res, user) => res.cookie('crib_session', sign(user), sessionCookie).json({ user });
 app.use('/api', (req, res, next) => {
@@ -51,20 +53,13 @@ app.use('/api', (req, res, next) => {
   }
   next();
 });
-const createRateLimiter = (max, windowMs) => {
-  const attempts = new Map();
-  const cleanup = setInterval(() => { const now = Date.now(); for (const [ip, entry] of attempts) if (entry.resetAt <= now) attempts.delete(ip); }, windowMs).unref();
-  return (req, res, next) => {
-    const now = Date.now(), key = req.ip || req.socket.remoteAddress || 'unknown';
-    let entry = attempts.get(key);
-    if (!entry || entry.resetAt <= now) { entry = { count: 0, resetAt: now + windowMs }; attempts.set(key, entry); }
-    entry.count++;
-    if (entry.count > max) { res.set('Retry-After', String(Math.ceil((entry.resetAt - now) / 1000))); return res.status(429).json({ error: 'Too many attempts. Please try again later.' }); }
-    next();
-  };
-};
-const registerRateLimit = createRateLimiter(5, 15 * 60 * 1000);
-const loginRateLimit = createRateLimiter(10, 15 * 60 * 1000);
+const apiRateLimit = rateLimit({ windowMs: 60 * 1000, limit: 120, standardHeaders: true, legacyHeaders: false,
+  message: { error: 'Too many requests. Please try again shortly.' } });
+const authRateLimit = rateLimit({ windowMs: 15 * 60 * 1000, limit: 10, standardHeaders: true, legacyHeaders: false,
+  message: { error: 'Too many authentication attempts. Please try again later.' } });
+app.get('/health', (req, res) => res.type('text').send('ok'));
+app.use('/api', apiRateLimit);
+app.use('/api/auth', authRateLimit);
 app.use('/uploads/verification', (q, res) => res.status(403).json({ error: 'Verification documents are private' }));
 app.use('/uploads', express.static(UP));
 app.use(express.static(path.join(__dirname, '..', 'public')));
@@ -82,7 +77,10 @@ const validateUploadedFiles = (req, res, next) => {
   return res.status(400).json({ error: 'One or more uploaded files do not match their file type.' });
 };
 
-const wrap = fn => (req, res) => { try { fn(req, res); } catch (e) { console.error(e); res.status(500).json({ error: 'Server error' }); } };
+const wrap = fn => (req, res, next) => Promise.resolve().then(() => fn(req, res, next)).catch(e => {
+  console.error(e);
+  if (!res.headersSent) res.status(500).json({ error: 'Server error' });
+});
 const bearer = req => {
   const authorization = req.headers.authorization || '';
   if (authorization.startsWith('Bearer ')) return authorization.slice(7);
@@ -210,7 +208,7 @@ app.patch('/api/admin/reports/:id', adminAuth, wrap((req, res) => {
 }));
 
 // ---- Auth
-app.post('/api/auth/register', registerRateLimit, wrap((req, res) => {
+app.post('/api/auth/register', wrap((req, res) => {
   const { name, email, phone, password, role } = req.body;
   if (!name || !email || !password || password.length < 8 || !['tenant', 'landlord'].includes(role))
     return res.status(400).json({ error: 'Fill every field. Password needs 8+ characters.' });
@@ -221,7 +219,7 @@ app.post('/api/auth/register', registerRateLimit, wrap((req, res) => {
   const user = { id: r.lastInsertRowid, name, role };
   setSession(res, user);
 }));
-app.post('/api/auth/login', loginRateLimit, wrap((req, res) => {
+app.post('/api/auth/login', wrap((req, res) => {
   const u = db.prepare('SELECT * FROM users WHERE email=?').get((req.body.email || '').toLowerCase());
   if (!u || !bcrypt.compareSync(req.body.password || '', u.password)) return res.status(401).json({ error: 'Wrong email or password' });
   const user = { id: u.id, name: u.name, role: u.role };

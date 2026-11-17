@@ -12,6 +12,7 @@ const { Resend } = require('resend');
 const resend = process.env.RESEND_API_KEY ? new Resend(process.env.RESEND_API_KEY) : null;
 if (process.env.SENTRY_DSN) Sentry.init({ dsn: process.env.SENTRY_DSN, environment: process.env.NODE_ENV || 'development', sendDefaultPii: false });
 const { matchesFilters, sortOrder, uploadSignatureMatches } = require('./helpers');
+const { saveImage } = require('./storage');
 
 const SECRET = process.env.JWT_SECRET;
 if (process.env.NODE_ENV === 'production' && (!SECRET || SECRET.length < 32)) {
@@ -54,8 +55,11 @@ app.use(helmet({ contentSecurityPolicy: process.env.NODE_ENV === 'production' ? 
 app.use(cookieParser());
 app.use(morgan(':method :status :response-time ms'));
 app.use(express.json({ limit: '50kb' }));
+app.use('/uploads', express.static(path.join(__dirname, '..', 'uploads'), {
+  setHeaders: res => res.setHeader('Cache-Control', 'public, max-age=31536000, immutable'),
+}));
 const sessionCookie = { httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production', path: '/api', maxAge: 7 * 24 * 60 * 60 * 1000 };
-const setSession = (res, user) => res.cookie('crib_session', sign(user), sessionCookie).json({ user });
+const setSession = (res, user) => { const token = sign(user); return res.cookie('crib_session', token, sessionCookie).json({ user, token }); };
 const registerSchema = z.object({
   name: z.string().trim().min(1).max(120),
   email: z.string().trim().toLowerCase().email().max(320),
@@ -126,31 +130,45 @@ app.use(express.static(path.join(__dirname, '..', 'public')));
 
 const validateUploadedFiles = (req, res, next) => {
   const files = req.files ? Object.values(req.files).flat() : req.file ? [req.file] : [];
+  const imageFiles = files.filter(file => file.fieldname === 'images');
+  const imageExtensions = new Set(['.jpg', '.jpeg', '.png', '.webp']);
+  if (imageFiles.some(file => !imageExtensions.has(path.extname(file.originalname || '').toLowerCase())))
+    return res.status(400).json({ error: 'Photos must use a .jpg, .jpeg, .png, or .webp filename.' });
   let invalid = false;
   for (const file of files) {
     const header = file.buffer.subarray(0, 16);
     if (!uploadSignatureMatches(header, file.mimetype, file.fieldname)) invalid = true;
   }
   if (!invalid) return next();
-  return res.status(400).json({ error: 'One or more uploaded files do not match their file type.' });
+  return res.status(400).json({ error: 'An uploaded photo or video does not match its declared file type.' });
 };
 
 const wrap = fn => (req, res, next) => Promise.resolve().then(() => fn(req, res, next)).catch(e => {
   console.error('Request failed:', e.name || 'Error', e.message || 'Unknown error');
   if (process.env.SENTRY_DSN) Sentry.captureException(e);
-  if (!res.headersSent) res.status(e.uploadFailure ? 502 : 500).json({ error: e.uploadFailure ? 'The upload service could not store that file. Please try again.' : 'Server error' });
+  if (!res.headersSent) res.status(e.statusCode || (e.uploadFailure ? 502 : 500)).json({ error: e.statusCode === 400 ? e.message : e.storageFailure ? e.message : e.uploadFailure ? 'The upload service could not store that file. Please try again.' : 'Server error' });
 });
-const bearer = req => {
-  const authorization = req.headers.authorization || '';
-  if (authorization.startsWith('Bearer ')) return authorization.slice(7);
+const cookieSessionToken = req => {
   if (req.cookies?.crib_session) return req.cookies.crib_session;
   const cookie = (req.headers.cookie || '').split(';').map(part => part.trim()).find(part => part.startsWith('crib_session='));
   try { return cookie ? decodeURIComponent(cookie.slice('crib_session='.length)) : ''; } catch { return ''; }
 };
+const bearer = req => {
+  const authorization = req.headers.authorization || '';
+  if (req.get('x-crib-tab-session') === '1') {
+    const tabToken = authorization.startsWith('Bearer ') ? authorization.slice(7) : '';
+    if (tabToken) { try { jwt.verify(tabToken, SECRET); return tabToken; } catch {} }
+    const cookieToken = cookieSessionToken(req), tabUserId = req.get('x-crib-tab-user');
+    if (!cookieToken || !tabUserId) return '';
+    try { return String(jwt.verify(cookieToken, SECRET).id) === String(tabUserId) ? cookieToken : ''; } catch { return ''; }
+  }
+  if (authorization.startsWith('Bearer ')) return authorization.slice(7);
+  return cookieSessionToken(req);
+};
 const auth = role => (req, res, next) => {
   const token = bearer(req);
   try { req.user = jwt.verify(token, SECRET); } catch { return res.status(401).json({ error: 'Please log in' }); }
-  if ((req.headers.authorization || '').startsWith('Bearer ')) {
+  if (req.get('x-crib-tab-session') !== '1' && (req.headers.authorization || '').startsWith('Bearer ')) {
     res.cookie('crib_session', token, sessionCookie);
     res.set('X-CRIB-Session-Migrated', '1');
   }
@@ -233,29 +251,18 @@ app.post('/api/me/verification', auth(), proofUpload.single('document'), validat
   const result = (await query('INSERT INTO verification_submissions(user_id,doc_type,file_path) VALUES($1,$2,$3)' + ' RETURNING id', [req.user.id, docType, JSON.stringify({ public_id: proof.public_id, format: proof.format, resource_type: proof.resource_type })]));
   res.json({ id: result.lastInsertRowid, status: 'pending' });
 }));
-app.get('/api/admin/verifications', adminAuth, wrap(async (req, res) => res.json((await query(`SELECT v.id,v.doc_type,v.status,v.submitted_at,u.id user_id,u.name,u.email,u.role
-  FROM verification_submissions v JOIN users u ON u.id=v.user_id WHERE v.status='pending' ORDER BY v.id`, [])))));
-app.get('/api/admin/verifications/:id/document', adminAuth, wrap(async (req, res) => {
-  const doc = ((await query('SELECT file_path FROM verification_submissions WHERE id=$1', [req.params.id]))[0]);
-  if (!doc) return res.status(404).json({ error: 'Document not found' });
-  const stored = jsonValue(doc.file_path, { public_id: doc.file_path, format: 'pdf', resource_type: 'raw' });
-  const url = cloudinary.utils.private_download_url(stored.public_id, stored.format, { resource_type: stored.resource_type, type: 'authenticated', expires_at: Math.floor(Date.now() / 1000) + 300 });
-  res.json({ url });
+app.get('/api/admin/reports', adminAuth, wrap(async (req, res) => {
+  const reports = await query(`SELECT r.id,r.message_id,r.reason,r.status,r.created_at,m.body,m.inquiry_id,u.name reporter
+    FROM message_reports r JOIN messages m ON m.id=r.message_id JOIN users u ON u.id=r.reporter_id
+    WHERE r.status='open' ORDER BY r.id`, []);
+  const history = new Map();
+  for (const edit of await query(`SELECT e.message_id,e.body,e.edited_at FROM message_edits e JOIN message_reports r ON r.message_id=e.message_id
+    WHERE r.status='open' ORDER BY e.id`, [])) {
+    const key = Number(edit.message_id);
+    history.set(key, [...(history.get(key) || []), { body: edit.body, edited_at: edit.edited_at }]);
+  }
+  res.json(reports.map(report => ({ ...report, edits: history.get(Number(report.message_id)) || [] })));
 }));
-app.patch('/api/admin/verifications/:id', adminAuth, wrap(async (req, res) => {
-  const status = req.body.status === 'approved' ? 'verified' : req.body.status === 'rejected' ? 'rejected' : null;
-  if (!status) return res.status(400).json({ error: 'Choose approve or reject' });
-  const result = (await query(`UPDATE verification_submissions SET status=$1,reviewed_at=CURRENT_TIMESTAMP,reviewer_note=$2 WHERE id=$3`, [status, String(req.body.note || '').slice(0, 500), req.params.id]));
-  if (!result.changes) return res.status(404).json({ error: 'Submission not found' });
-  const submission = ((await query('SELECT user_id FROM verification_submissions WHERE id=$1', [req.params.id]))[0]);
-  const user = ((await query('SELECT role FROM users WHERE id=$1', [submission.user_id]))[0]);
-    const approved = ((await query("SELECT 1 FROM verification_submissions WHERE user_id=$1 AND status='verified' LIMIT 1", [submission.user_id]))[0]);
-    (await query(`UPDATE users SET ${user.role === 'landlord' ? 'verified' : 'tenant_verified'}=$1 WHERE id=$2`, [!!approved, submission.user_id]));
-  res.json({ ok: true });
-}));
-app.get('/api/admin/reports', adminAuth, wrap(async (req, res) => res.json((await query(`SELECT r.id,r.reason,r.status,r.created_at,m.body,m.inquiry_id,u.name reporter
-  FROM message_reports r JOIN messages m ON m.id=r.message_id JOIN users u ON u.id=r.reporter_id
-  WHERE r.status='open' ORDER BY r.id`, [])))));
 app.patch('/api/admin/reports/:id', adminAuth, wrap(async (req, res) => {
   const status = ['reviewed','dismissed'].includes(req.body.status) ? req.body.status : null;
   if (!status) return res.status(400).json({ error: 'Choose a report status' });
@@ -315,7 +322,9 @@ app.post('/api/auth/login', wrap(async (req, res) => {
   const user = { id: u.id, name: u.name, role: u.role };
   setSession(res, user);
 }));
-app.post('/api/auth/logout', (req, res) => res.clearCookie('crib_session', { httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production', path: '/api' }).json({ ok: true }));
+app.post('/api/auth/logout', (req, res) => req.get('x-crib-tab-session') === '1'
+  ? res.json({ ok: true })
+  : res.clearCookie('crib_session', { httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production', path: '/api' }).json({ ok: true }));
 app.post('/api/auth/forgot-password', wrap(async (req, res) => {
   const parsed = forgotSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'Enter a valid email address.' });
@@ -396,9 +405,7 @@ app.post('/api/listings', auth('landlord'), upload.fields([{ name: 'images', max
   if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Check the property details.' });
   const b = parsed.data;
   const files = req.files || {};
-  const imgs = await Promise.all((files.images || []).map(async file => (await uploadToCloudinary(file, {
-    folder: 'crib', resource_type: 'image', transformation: [{ width: 1600, crop: 'limit', quality: 'auto', fetch_format: 'auto' }],
-  })).secure_url));
+  const imgs = await Promise.all((files.images || []).map(file => saveImage(file.buffer, file.originalname)));
   const videos = await Promise.all((files.videos || []).map(async file => (await uploadToCloudinary(file, { folder: 'crib', resource_type: 'video' })).secure_url));
   const details = Object.fromEntries(['power','water','internet','security','flooding','noise'].map(k => [k, String(b[k] || '').trim().slice(0,160)]));
   const lat = b.latitude === '' ? null : Number(b.latitude), lng = b.longitude === '' ? null : Number(b.longitude);
@@ -452,21 +459,46 @@ const threadFor = async (id, uid) => ((await query(`SELECT i.id, l.title FROM in
 app.get('/api/inquiries/:id/messages', auth(), wrap(async (req, res) => {
   const t = await threadFor(req.params.id, req.user.id);
   if (!t) return res.status(404).json({ error: 'Conversation not found' });
-  res.json({ ...t, me: req.user.id, messages: (await query('SELECT m.*, u.name sender FROM messages m JOIN users u ON u.id=m.sender_id WHERE inquiry_id=$1 ORDER BY m.id', [t.id])) });
+  const messages = await query(`SELECT m.*, u.name sender, parent.body reply_body, parent_user.name reply_sender
+    FROM messages m JOIN users u ON u.id=m.sender_id
+    LEFT JOIN messages parent ON parent.id=m.reply_to_id
+    LEFT JOIN users parent_user ON parent_user.id=parent.sender_id
+    WHERE m.inquiry_id=$1 ORDER BY m.id`, [t.id]);
+  const reported = new Set((await query(`SELECT DISTINCT r.message_id FROM message_reports r JOIN messages m ON m.id=r.message_id
+    WHERE m.inquiry_id=$1 AND r.status='open'`, [t.id])).map(row => Number(row.message_id)));
+  res.json({ ...t, me: req.user.id, messages: messages.map(message => ({ ...message, reported: reported.has(Number(message.id)) })) });
 }));
 app.post('/api/inquiries/:id/messages', auth(), wrap(async (req, res) => {
-  const parsed = z.object({ body: z.string().trim().min(1).max(2000) }).safeParse(req.body);
+  const parsed = z.object({ body: z.string().trim().min(1).max(2000), reply_to_id: z.coerce.number().int().positive().optional() }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'Write a message of 2,000 characters or fewer.' });
-  const body = parsed.data.body;
+  const { body, reply_to_id: replyToId } = parsed.data;
   const thread = await threadFor(req.params.id, req.user.id);
   if (!body || !thread) return res.status(400).json({ error: 'Message not sent' });
-  (await query('INSERT INTO messages(inquiry_id,sender_id,body) VALUES($1,$2,$3)' + ' RETURNING id', [req.params.id, req.user.id, body]));
+  if (replyToId && !((await query('SELECT id FROM messages WHERE id=$1 AND inquiry_id=$2', [replyToId, req.params.id]))[0]))
+    return res.status(400).json({ error: 'You can only reply to a message in this conversation.' });
+  (await query('INSERT INTO messages(inquiry_id,sender_id,body,reply_to_id) VALUES($1,$2,$3,$4)' + ' RETURNING id', [req.params.id, req.user.id, body, replyToId || null]));
   const peer = ((await query(`SELECT CASE WHEN i.tenant_id=$2 THEN l.landlord_id ELSE i.tenant_id END recipient_id
     FROM inquiries i JOIN listings l ON l.id=i.listing_id WHERE i.id=$1`, [req.params.id, req.user.id]))[0]);
   await sendConversationEmail(req.params.id, peer.recipient_id, 'New message in your CRIB conversation', `You have a new message about ${thread.title}.`);
   res.json({ ok: true });
 }));
-app.post('/api/messages/:id/report', auth(), wrap(async (req, res) => {
+app.patch('/api/messages/:id', auth(), wrap(async (req,res) =>{
+  const parsed = z.object({ body: z.string().trim().min(1).max(2000) }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Write a message of 2,000 characters or fewer.' });
+  const message = ((await query('SELECT id,created_at,body FROM messages WHERE id=$1 AND sender_id=$2', [req.params.id, req.user.id]))[0]);
+  if (!message) return res.status(404).json({ error: 'Message not found' });
+  if (((await query("SELECT 1 FROM message_reports WHERE message_id=$1 AND status='open' LIMIT 1", [message.id]))[0]))
+    return res.status(409).json({ error: 'This message is under report review and cannot be edited.' });
+  if (new Date(message.created_at).getTime() < Date.now() - 10 * 60 * 1000)
+    return res.status(403).json({ error: 'Messages can only be edited within 10 minutes of sending.' });
+  if (parsed.data.body === message.body) return res.json({ ok: true, body: message.body, edited_at: null });
+  const updated = await withTransaction(async () => {
+    await query('INSERT INTO message_edits(message_id,body) VALUES($1,$2)', [message.id, message.body]);
+    return (await query('UPDATE messages SET body=$1,edited_at=CURRENT_TIMESTAMP WHERE id=$2 RETURNING body,edited_at', [parsed.data.body, message.id]))[0];
+  });
+  res.json({ ok: true, body: updated.body, edited_at: updated.edited_at });
+}));
+app.post('/api/messages/:id/report', auth(), wrap(async (req,res) =>{
   const message = ((await query(`SELECT m.id,m.inquiry_id FROM messages m JOIN inquiries i ON i.id=m.inquiry_id JOIN listings l ON l.id=i.listing_id
     WHERE m.id=$1 AND (i.tenant_id=$2 OR l.landlord_id=$3)`, [req.params.id, req.user.id, req.user.id]))[0]);
   if (!message) return res.status(404).json({ error: 'Message not found' });
@@ -619,7 +651,6 @@ app.post('/api/roommates/:id/messages', auth('tenant'), wrap(async (req,res) =>{
   if(!post||!body)return res.status(400).json({error:'Roommate post is unavailable or message is empty'});
   let recipient=post.tenant_id;
   if(post.tenant_id===req.user.id){recipient=Number(req.body.recipient_id);if(!((await query('SELECT 1 FROM roommate_messages WHERE post_id=$1 AND sender_id=$2', [post.id,recipient]))[0]))return res.status(403).json({error:'You can reply only to tenants who contacted you'})}
-  else if(post.tenant_id===req.user.id)return res.status(400).json({error:'You cannot message yourself'});
   (await query('INSERT INTO roommate_messages(post_id,sender_id,recipient_id,body) VALUES($1,$2,$3,$4)' + ' RETURNING id', [post.id,req.user.id,recipient,body.slice(0,2000)]));res.json({ok:true});
 }));
 app.patch('/api/roommates/:id/close', auth('tenant'), wrap(async (req,res) =>res.json({ok:!!(await query("UPDATE roommate_posts SET status='closed' WHERE id=$1 AND tenant_id=$2", [req.params.id,req.user.id])).changes})));
@@ -627,13 +658,13 @@ app.patch('/api/roommates/:id/close', auth('tenant'), wrap(async (req,res) =>res
 app.use('/api', (q, res) => res.status(404).json({ error: 'Not found' }));
 app.use((error, req, res, next) => {
   if (error instanceof multer.MulterError) {
-    const message = error.code === 'LIMIT_FILE_SIZE' ? 'Each upload must be 5 MB or smaller.' : error.code === 'LIMIT_UNEXPECTED_FILE' ? 'Use JPEG, PNG, or WebP images and MP4 or WebM walkthroughs; upload no more than six files.' : 'Upload no more than six files.';
+    const message = error.code === 'LIMIT_FILE_SIZE' ? 'Each upload must be 5 MB or smaller.' : error.code === 'LIMIT_UNEXPECTED_FILE' ? 'Use JPEG, PNG, or WebP photos and MP4 or WebM walkthroughs. Upload up to six photos and one video.' : 'Upload up to six files.';
     return res.status(400).json({ error: message });
   }
   console.error('Unhandled request error:', error.name || 'Error', error.message || 'Unknown error');
   if (process.env.SENTRY_DSN) Sentry.captureException(error);
   if (res.headersSent) return next(error);
-  res.status(error.uploadFailure ? 502 : 500).json({ error: error.uploadFailure ? 'The upload service could not store that file. Please try again.' : 'Server error' });
+  res.status(error.statusCode || (error.uploadFailure ? 502 : 500)).json({ error: error.statusCode === 400 ? error.message : error.storageFailure ? error.message : error.uploadFailure ? 'The upload service could not store that file. Please try again.' : 'Server error' });
 });
 
 let server;

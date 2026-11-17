@@ -1,6 +1,7 @@
 
 const $=s=>document.querySelector(s),app=$('#app');
-let user=JSON.parse(localStorage.u||'null'),cur='NGN',config={agentFeeRate:.1,listingFee:0};
+const readTabUser=()=>{try{return JSON.parse(sessionStorage.getItem('u')||'null')}catch{return null}};
+let user=readTabUser(),cur='NGN',config={agentFeeRate:.1,listingFee:0};
 const savedListingIds=new Set();
 const savedTheme=localStorage.getItem('crib-theme');
 document.documentElement.dataset.theme=savedTheme||((matchMedia('(prefers-color-scheme: dark)').matches)?'dark':'light');
@@ -25,7 +26,7 @@ function askConfirm(message,confirmText='Confirm'){
 app.addEventListener('invalid',event=>{const field=event.target;if(!(field instanceof HTMLElement))return;field.classList.add('invalid-field');let error=field.nextElementSibling;if(!error?.classList.contains('field-error')){error=document.createElement('small');error.className='field-error';error.setAttribute('role','alert');field.insertAdjacentElement('afterend',error)}error.textContent=field.validationMessage;field.addEventListener('input',()=>{if(field.validity.valid){field.classList.remove('invalid-field');error.remove()}},{once:true});setTimeout(()=>field.classList.remove('invalid-field'),1800)},true);
 function labelUnlabelledControls(){app.querySelectorAll('input:not([type=hidden]),select,textarea').forEach(control=>{if(control.labels?.length||control.hasAttribute('aria-label')||control.hasAttribute('aria-labelledby'))return;const fallback=control.getAttribute('placeholder')||control.name.replace(/[_-]+/g,' ');if(fallback)control.setAttribute('aria-label',fallback)})}
 async function api(p,o={}){
-  const h={};if(!['GET','HEAD','OPTIONS'].includes(String(o.method||'GET').toUpperCase()))h['X-Requested-With']='XMLHttpRequest';
+  const h={'X-CRIB-Tab-Session':'1'};if(user?.id)h['X-CRIB-Tab-User']=String(user.id);if(sessionStorage.t)h.Authorization='Bearer '+sessionStorage.t;if(!['GET','HEAD','OPTIONS'].includes(String(o.method||'GET').toUpperCase()))h['X-Requested-With']='XMLHttpRequest';
   if(o.body&&!(o.body instanceof FormData)){h['Content-Type']='application/json';o.body=JSON.stringify(o.body)}
   const r=await fetch('/api'+p,{...o,credentials:'same-origin',headers:h}),d=await r.json().catch(()=>({}));
   if(!r.ok)throw new Error(d.error||'Something went wrong');return d}
@@ -137,7 +138,7 @@ function login(){
   $('#t').onclick=()=>{reg=!reg;draw()};
   $('.password-toggle').onclick=e=>{const button=e.currentTarget,input=$('#auth-password'),show=input.type==='password';input.type=show?'text':'password';button.textContent=show?'Hide':'Show';button.setAttribute('aria-label',`${show?'Hide':'Show'} password`);button.setAttribute('aria-pressed',String(show))};
   $('#a').onsubmit=async e=>{e.preventDefault();const submit=e.target.querySelector('button[type=submit],button:not([type])');submit.disabled=true;submit.textContent=reg?'Creating account...':'Signing in...';try{const r=await api('/auth/'+(reg?'register':'login'),{method:'POST',body:Object.fromEntries(new FormData(e.target))});
-    localStorage.removeItem('t');localStorage.u=JSON.stringify(r.user);user=r.user;location.hash='#/'}catch(x){$('#e').textContent=x.message;submit.disabled=false;submit.textContent=reg?'Create account':'Log in'}}};draw()}
+    sessionStorage.t=r.token;sessionStorage.u=JSON.stringify(r.user);localStorage.removeItem('t');localStorage.removeItem('u');user=r.user;location.hash='#/'}catch(x){$('#e').textContent=x.message;submit.disabled=false;submit.textContent=reg?'Create account':'Log in'}}};draw()}
 
 function forgotPasswordPage(){
   app.innerHTML='<section class=panel><h1>Reset your password</h1><p class=mut>Enter your account email. If it matches, we will send a single-use reset link.</p><form id=forgot-form class=form><label>Email<input name=email type=email autocomplete=email required></label><button>Send reset link</button><div id=forgot-error class=err role=alert></div><div id=forgot-result role=status></div></form></section>';
@@ -157,7 +158,7 @@ async function profile(id){
   if(!id&&!user)return location.hash='#/login';
   const account=id?await api(`/users/${encodeURIComponent(id)}/profile`):await api('/me');
   let documents=[];
-  if(!id){user={...user,...account};localStorage.u=JSON.stringify(user);nav();documents=await api('/me/verification')}
+  if(!id){user={...user,...account};sessionStorage.u=JSON.stringify(user);nav();documents=await api('/me/verification')}
   const role=roleName(account.role),joined=account.created_at?new Date(account.created_at.replace(' ','T')+'Z').toLocaleDateString([],{month:'long',year:'numeric'}):'Unknown';
   const starText=rating=>Array.from({length:5},(_,i)=>i<Math.round(rating)?'&#9733;':'&#9734;').join('');
   const reviews=(account.reviews||[]).map(r=>`<article class=review-card><div class=review-card-head><strong>CRIB ${r.reviewer_role==='landlord'?'landlord':'tenant'}</strong><time>${esc(new Date((r.updated_at||r.created_at).replace(' ','T')+'Z').toLocaleDateString([],{month:'short',year:'numeric'}))}</time></div><div class=stars-display role=img aria-label="${esc(r.rating)} out of 5 stars">${starText(r.rating)}</div><p>${esc(r.comment||'Left a tenancy review.')}</p></article>`).join('');
@@ -250,8 +251,8 @@ async function renderAdminQueue(){
   const request=(path,options={})=>api('/admin'+path,options);
   try{
     const [verification,reports,listingReports]=await Promise.all([request('/landlords?status=pending'),request('/reports'),request('/listing-reports')]);
-    app.innerHTML=`<section class=profile-page><header class=profile-heading><span class=eyebrow>CRIB operations</span><h1>Admin review</h1><button class=ghost id=admin-signout>Log out</button></header><section class=feature-panel><h2>Landlord verification queue (${verification.length})</h2><div class=admin-list>${verification.map(v=>`<article class=feature-item style="display:block"><div class=results-head><div><strong>${esc(v.name)} | ${esc(v.doc_type.replaceAll('_',' '))}</strong><small>${esc(v.email)} · ${esc(v.submitted_at)}</small></div><button data-doc="${v.user_id}">View private document</button></div><input data-note="${v.user_id}" placeholder="Optional reviewer note"><div class=row style="margin-top:9px"><button data-verify="${v.user_id}:approve">Approve</button><button class=danger data-verify="${v.user_id}:reject">Reject</button></div></article>`).join('')||'<p class=mut>No pending landlord verification documents.</p>'}</div></section><section class=feature-panel><h2>Message reports (${reports.length})</h2><div class=admin-list>${reports.map(r=>`<article class=feature-item style="display:block"><p><b>${esc(r.reporter)}</b> reported: ${esc(r.reason)}</p><blockquote>${esc(r.body)}</blockquote><div class=row><button data-report-status="${r.id}:reviewed">Mark reviewed</button><button class=ghost data-report-status="${r.id}:dismissed">Dismiss</button><a href="#/inbox/${r.inquiry_id}">Open conversation</a></div></article>`).join('')||'<p class=mut>No open message reports.</p>'}</div></section><section class=feature-panel><h2>Listing reports (${listingReports.length})</h2><div class=admin-list>${listingReports.map(r=>`<article class=feature-item><strong>${esc(r.title)}</strong><p>${esc(r.reason)}</p>${r.details?`<p>${esc(r.details)}</p>`:''}<small>Reported by ${esc(r.reporter)}</small><div class=row><button data-listing-report="${r.id}:reviewed">Mark reviewed</button><button class=ghost data-listing-report="${r.id}:dismissed">Dismiss</button></div></article>`).join('')||'<p class=mut>No open listing reports.</p>'}</div></section></section>`;
-    $('#admin-signout').onclick=async()=>{await api('/auth/logout',{method:'POST',body:{}});localStorage.removeItem('u');user=null;nav();location.hash='#/'};
+    app.innerHTML=`<section class=profile-page><header class=profile-heading><span class=eyebrow>CRIB operations</span><h1>Admin review</h1><button class=ghost id=admin-signout>Log out</button></header><section class=feature-panel><h2>Landlord verification queue (${verification.length})</h2><div class=admin-list>${verification.map(v=>`<article class=feature-item style="display:block"><div class=results-head><div><strong>${esc(v.name)} | ${esc(v.doc_type.replaceAll('_',' '))}</strong><small>${esc(v.email)} · ${esc(v.submitted_at)}</small></div><button data-doc="${v.user_id}">View private document</button></div><input data-note="${v.user_id}" placeholder="Optional reviewer note"><div class=row style="margin-top:9px"><button data-verify="${v.user_id}:approve">Approve</button><button class=danger data-verify="${v.user_id}:reject">Reject</button></div></article>`).join('')||'<p class=mut>No pending landlord verification documents.</p>'}</div></section><section class=feature-panel><h2>Message reports (${reports.length})</h2><div class=admin-list>${reports.map(r=>`<article class=feature-item style="display:block"><p><b>${esc(r.reporter)}</b> reported: ${esc(r.reason)}</p><blockquote>${esc(r.body)}</blockquote>${r.edits?.length?`<details class=report-history><summary>Earlier versions (${r.edits.length})</summary><ol>${r.edits.map(e=>`<li>${esc(e.body)}</li>`).join('')}</ol></details>`:''}<div class=row><button data-report-status="${r.id}:reviewed">Mark reviewed</button><button class=ghost data-report-status="${r.id}:dismissed">Dismiss</button><a href="#/inbox/${r.inquiry_id}">Open conversation</a></div></article>`).join('')||'<p class=mut>No open message reports.</p>'}</div></section><section class=feature-panel><h2>Listing reports (${listingReports.length})</h2><div class=admin-list>${listingReports.map(r=>`<article class=feature-item><strong>${esc(r.title)}</strong><p>${esc(r.reason)}</p>${r.details?`<p>${esc(r.details)}</p>`:''}<small>Reported by ${esc(r.reporter)}</small><div class=row><button data-listing-report="${r.id}:reviewed">Mark reviewed</button><button class=ghost data-listing-report="${r.id}:dismissed">Dismiss</button></div></article>`).join('')||'<p class=mut>No open listing reports.</p>'}</div></section></section>`;
+    $('#admin-signout').onclick=async()=>{await api('/auth/logout',{method:'POST',body:{}});sessionStorage.removeItem('t');sessionStorage.removeItem('u');user=null;nav();location.hash='#/'};
     app.querySelectorAll('[data-doc]').forEach(b=>b.onclick=async()=>{const tab=window.open('about:blank','_blank');try{const data=await request(`/landlords/${b.dataset.doc}/document`);if(tab)tab.location=data.url;else location.href=data.url}catch(e){tab?.close();notify(e.message,'error')}});
     app.querySelectorAll('[data-verify]').forEach(b=>b.onclick=async()=>{const[id,decision]=b.dataset.verify.split(':');b.disabled=true;try{await request(`/users/${id}/verify`,{method:'PATCH',body:{decision,reason:app.querySelector(`[data-note="${id}"]`).value}});notify(`Verification ${decision === 'approve' ? 'approved' : 'rejected'}.`,'success');renderAdminQueue()}catch(e){b.disabled=false;notify(e.message,'error')}});
     app.querySelectorAll('[data-report-status]').forEach(b=>b.onclick=async()=>{const[id,status]=b.dataset.reportStatus.split(':');await request(`/reports/${id}`,{method:'PATCH',body:{status}});renderAdminQueue()});
@@ -307,7 +308,44 @@ function newL(){
   imageInput.onchange=()=>{selectedImages=[...imageInput.files].slice(0,6);if(imageInput.files.length>6)notify('Choose no more than six images. The first six are selected.','info');drawPreviews()};
   $('#n').onsubmit=async e=>{e.preventDefault();const submit=e.target.querySelector('button');submit.disabled=true;submit.textContent='Publishing...';try{const body=await compressListingPhotos(e.target),r=await api('/listings',{method:'POST',body});location.hash='#/listing/'+r.id}catch(x){$('#e').textContent=x.message;submit.disabled=false;submit.textContent='Publish listing'}}}
 
-const chatMessageHTML=(message,myId)=>{const time=message.created_at?new Date(message.created_at.replace(' ','T')+'Z').toLocaleTimeString([],{hour:'numeric',minute:'2-digit'}):'';return `<div class="chat-bubble ${message.sender_id===myId?'me':''}" data-message-id="${message.id}"><small>${esc(message.sender)}${time?' | '+esc(time):''}</small>${esc(message.body)}${message.sender_id!==myId?`<button class=message-report data-report="${message.id}">Report this message</button>`:''}</div>`};
+const messageDate=value=>{if(!value)return null;const raw=String(value).trim(),naive=raw.match(/^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2}(?:\.\d+)?)$/),date=new Date(naive?`${naive[1]}T${naive[2]}Z`:raw);return Number.isNaN(date.getTime())?null:date};
+const EDIT_WINDOW_MS=10*60*1000;
+const canEditMessage=message=>{const sent=messageDate(message.created_at);return !message.reported&&!!sent&&Date.now()-sent.getTime()<EDIT_WINDOW_MS};
+const chatMessageHTML=(message,myId)=>{const mine=String(message.sender_id)===String(myId),editItem=mine&&canEditMessage(message)?`<button type=button class=chat-menu-item data-edit="${message.id}">Edit message</button>`:'',menuActions=editItem||(mine?'':`<button type=button class=chat-menu-item data-report="${message.id}">Report message</button>`),moreMenu=menuActions?`<details class=chat-more-actions><summary aria-label="More message actions" title="More actions"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="5" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="12" cy="19" r="1.5"/></svg></summary>${menuActions}</details>`:'',sentAt=messageDate(message.created_at),sender=String(message.sender|| (mine?user?.name:'Other participant')||'Unknown sender').trim(),stamp=sentAt?`<time datetime="${sentAt.toISOString()}">${esc(new Intl.DateTimeFormat(undefined,{dateStyle:'medium',timeStyle:'short'}).format(sentAt))}</time>`:'<time>Time unavailable</time>',quote=message.reply_to_id?`<button type=button class=chat-quoted-message data-jump-message="${message.reply_to_id}"><strong>${esc(message.reply_sender||'Message')}</strong><span>${esc(String(message.reply_body||'Original message unavailable').slice(0,180))}</span></button>`:'';return `<div class="chat-row ${mine?'me':'other'}"><div class="chat-bubble ${mine?'me':'other'}" data-message-id="${message.id}"><small class=chat-meta><strong>${esc(sender)}</strong> · ${stamp}${message.edited_at?' · <span class=chat-edited>edited</span>':''}</small>${quote}<div class=chat-message-body>${esc(message.body)}</div></div><div class=chat-side-actions><button type=button class=chat-reply-icon data-reply-message="${message.id}" aria-label="Reply to ${esc(sender)}" title="Reply"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 8 5 12l5 4M5 12h8a6 6 0 0 1 6 6"/></svg></button>${moreMenu}</div></div>`};
+function bindMessageActions(box){
+  box.addEventListener('click',async event=>{
+    const edit=event.target.closest('[data-edit]');
+    if(edit)return startMessageEdit(edit);
+    const report=event.target.closest('[data-report]');
+    if(!report||!await askConfirm('Report this message for admin review?','Report message'))return;
+    try{await api(`/messages/${report.dataset.report}/report`,{method:'POST',body:{reason:'Possible scam or suspicious payment request'}});report.textContent='Reported';report.disabled=true;notify('Message reported for review.','success')}catch(error){notify(error.message,'error')}
+  });
+}
+function startMessageEdit(button){
+  const bubble=button.closest('.chat-row')?.querySelector('.chat-bubble'),body=bubble?.querySelector('.chat-message-body');
+  if(!body||body.querySelector('.chat-edit-form'))return;
+  const original=body.textContent;
+  button.closest('details').open=false;
+  const form=document.createElement('form');
+  form.className='chat-edit-form';
+  form.innerHTML='<textarea maxlength=2000 required aria-label="Edit message"></textarea><div class=chat-edit-actions><button type=submit>Save</button><button type=button class=chat-edit-cancel>Cancel</button></div>';
+  const textarea=form.querySelector('textarea'),restore=()=>{body.textContent=original};
+  textarea.value=original;
+  form.querySelector('.chat-edit-cancel').onclick=restore;
+  textarea.onkeydown=event=>{if(event.key==='Escape')restore();else if(event.key==='Enter'&&!event.shiftKey&&!event.isComposing){event.preventDefault();form.requestSubmit()}};
+  form.onsubmit=async event=>{
+    event.preventDefault();
+    try{
+      const saved=await api('/messages/'+bubble.dataset.messageId,{method:'PATCH',body:{body:textarea.value}});
+      body.textContent=saved.body;
+      if(saved.body!==original&&!bubble.querySelector('.chat-edited'))bubble.querySelector('.chat-meta')?.insertAdjacentHTML('beforeend',' · <span class=chat-edited>edited</span>');
+      notify('Message updated.','success');
+    }catch(error){restore();notify(error.message,'error')}
+  };
+  body.replaceChildren(form);
+  textarea.focus();textarea.select();
+}
+
 async function inbox(id){
   const renderVersion=++inboxRenderVersion;
   const isCurrentInbox=()=>renderVersion===inboxRenderVersion&&/^#\/(inbox(?:\/(?:list|\d+))?|thread\/\d+)$/.test(location.hash||'');
@@ -317,7 +355,7 @@ async function inbox(id){
   if(!isCurrentInbox())return;
   const activeId=id==='list'?null:(id||conversations[0]?.id);
   const active=conversations.find(i=>String(i.id)===String(activeId));
-  let chat='';
+  let chat='',messageIndex=new Map();
   if(active){
     const t=await api(`/inquiries/${active.id}/messages`);
     if(!isCurrentInbox())return;
@@ -325,19 +363,27 @@ async function inbox(id){
     const peerId=user.role==='landlord'?active.tenant_id:active.landlord_id;
     const risky=t.messages.some(m=>/\b(deposit|transfer|send money|pay before|advance fee|reservation fee|account number)\b/i.test(m.body));
     const messages=t.messages.map(m=>chatMessageHTML(m,t.me)).join('');
+    messageIndex=new Map(t.messages.map(message=>[String(message.id),message]));
     const confirmTenancy=user.role==='landlord'?`<details class=tenancy-confirm><summary>Confirm tenancy and start the lease</summary><form id=tenancy-form><label>Move-in date<input type=date name=start_date required></label><label>Monthly rent<input name=monthly_rent type=number min=0 value="${Math.round(active.annual_rent/12)}" required></label><label>Lease length in months<input name=duration_months type=number min=1 max=60 value=12 required></label><label>House rules / terms<textarea name=rules rows=2></textarea></label><button>Confirm tenancy</button></form></details>`:'';
-    chat=`<header class=chat-head><a class=chat-back href="#/inbox/list">Back to inbox</a><div class=inbox-avatar>${esc((peer||'?').trim().slice(0,1).toUpperCase())}</div><div class=chat-title><strong><a href="#/profile/${peerId}" style="color:inherit;text-decoration:none">${esc(peer)}</a></strong><span>About ${esc(active.title)}</span></div></header>${risky?'<div class=safety-banner><strong>Payment safety:</strong> CRIB will never ask you to pay before viewing. Do not send deposits or fees to secure a viewing; report suspicious messages.</div>':''}<div class=chat-messages id=chat-messages><div class=chat-day>Conversation about this home</div>${messages||'<div class=chat-empty><strong>Say hello</strong><p>Start the conversation with a message about the listing.</p></div>'}</div>${confirmTenancy}<form id=reply class=chat-compose><textarea name=body rows=1 placeholder="Write a message..." aria-label="Write a message" required></textarea><button class=chat-send aria-label="Send message">Send</button></form><div id=chat-error class=err role=alert></div>`;
+    chat=`<header class=chat-head><a class=chat-back href="#/inbox/list">Back to inbox</a><div class=inbox-avatar>${esc((peer||'?').trim().slice(0,1).toUpperCase())}</div><div class=chat-title><strong><a href="#/profile/${peerId}" style="color:inherit;text-decoration:none">${esc(peer)}</a></strong><span>About ${esc(active.title)}</span></div></header>${risky?'<div class=safety-banner><strong>Payment safety:</strong> CRIB will never ask you to pay before viewing. Do not send deposits or fees to secure a viewing; report suspicious messages.</div>':''}<div class=chat-messages id=chat-messages><div class=chat-day>Conversation about this home</div>${messages||'<div class=chat-empty><strong>Say hello</strong><p>Start the conversation with a message about the listing.</p></div>'}</div><div class=chat-footer>${confirmTenancy}<div id=replying-to class=chat-replying-to hidden><span><strong></strong><small></small></span><button type=button id=cancel-reply aria-label="Cancel reply">Cancel</button></div><form id=reply class=chat-compose><input type=hidden name=reply_to_id><textarea name=body rows=1 maxlength=2000 placeholder="Write a message..." aria-label="Write a message" required></textarea><button class=chat-send aria-label="Send message">Send</button></form><div id=chat-error class=err role=alert></div></div>`;
   }else{
     chat=`<div class=chat-empty><div class=chat-empty-icon>*</div><strong>${conversations.length?'Choose a conversation':'Your messages live here'}</strong><p>${conversations.length?'Select a chat to pick up where you left off.':'Contact a landlord from a property listing to start a direct conversation.'}</p></div>`;
   }
   app.innerHTML=`<section class="inbox-shell ${active?'has-thread':''}"><aside class=inbox-side><div class=inbox-side-head><h1>Messages</h1><p>Direct conversations, no middlemen</p></div><div class=inbox-items>${conversations.map(c=>{const peer=user.role==='landlord'?c.tenant:c.landlord;return `<a class="inbox-item ${active&&c.id===active.id?'selected':''}" href="#/inbox/${c.id}"><span class=inbox-avatar>${esc((peer||'?').trim().slice(0,1).toUpperCase())}</span><span class=inbox-copy><strong>${esc(peer)}</strong><span>${esc(c.title)}</span><span class=inbox-preview>${esc(c.last||'No messages yet')}</span></span></a>`}).join('')||'<div class=inbox-empty>No conversations yet.</div>'}</div></aside><section class=inbox-chat>${chat}</section></section>`;
-  const messageBox=$('#chat-messages');if(messageBox)messageBox.scrollTop=messageBox.scrollHeight;
-  app.querySelectorAll('[data-report]').forEach(button=>button.onclick=async()=>{if(!await askConfirm('Report this message for admin review?','Report message'))return;try{await api(`/messages/${button.dataset.report}/report`,{method:'POST',body:{reason:'Possible scam or suspicious payment request'}});button.textContent='Reported';button.disabled=true;notify('Message reported for review.','success')}catch(e){notify(e.message,'error')}});
+  const messageBox=$('#chat-messages');if(messageBox){messageBox.scrollTop=messageBox.scrollHeight;bindMessageActions(messageBox)}
   if($('#tenancy-form'))$('#tenancy-form').onsubmit=async e=>{e.preventDefault();try{const result=await api(`/inquiries/${active.id}/tenancy`,{method:'POST',body:Object.fromEntries(new FormData(e.target))});location.hash='#/tenancies/'+result.id}catch(x){$('#chat-error').textContent=x.message}};
   if($('#reply')){
-    const reply=$('#reply'),textarea=reply.querySelector('textarea');
+    const reply=$('#reply'),textarea=reply.querySelector('textarea'),replyPreview=$('#replying-to'),replyTarget=reply.querySelector('[name=reply_to_id]');
+    const clearReply=()=>{replyTarget.value='';replyPreview.hidden=true;replyPreview.querySelector('strong').textContent='';replyPreview.querySelector('small').textContent=''};
+    $('#cancel-reply').onclick=clearReply;
+    messageBox.addEventListener('click',event=>{
+      const replyButton=event.target.closest('[data-reply-message]');
+      if(replyButton){const target=messageIndex.get(String(replyButton.dataset.replyMessage));if(!target)return;replyTarget.value=String(target.id);replyPreview.querySelector('strong').textContent=`Replying to ${target.sender||'message'}`;replyPreview.querySelector('small').textContent=String(target.body||'').slice(0,180);replyPreview.hidden=false;textarea.focus();return}
+      const quote=event.target.closest('[data-jump-message]');
+      if(quote){const target=[...messageBox.querySelectorAll('[data-message-id]')].find(node=>node.dataset.messageId===String(quote.dataset.jumpMessage));target?.scrollIntoView({behavior:'smooth',block:'center'})}
+    });
     textarea.addEventListener('keydown',event=>{if(event.key==='Enter'&&!event.shiftKey&&!event.isComposing){event.preventDefault();reply.requestSubmit()}});
-    reply.onsubmit=async e=>{e.preventDefault();const submit=e.target.querySelector('button');submit.disabled=true;try{await api(`/inquiries/${active.id}/messages`,{method:'POST',body:{body:e.target.body.value}});await inbox(active.id)}catch(x){$('#chat-error').textContent=x.message;submit.disabled=false}};
+    reply.onsubmit=async e=>{e.preventDefault();const submit=e.target.querySelector('button'),payload={body:e.target.body.value};if(replyTarget.value)payload.reply_to_id=Number(replyTarget.value);submit.disabled=true;try{await api(`/inquiries/${active.id}/messages`,{method:'POST',body:payload});await inbox(active.id)}catch(x){$('#chat-error').textContent=x.message;submit.disabled=false}};
     let latestId=[...document.querySelectorAll('#chat-messages [data-message-id]')].reduce((latest,message)=>Math.max(latest,Number(message.dataset.messageId)||0),0),pollInFlight=false;
     const poll=setInterval(async()=>{
       if(document.hidden||pollInFlight)return;
@@ -345,10 +391,9 @@ async function inbox(id){
       if(!isCurrentInbox()||String(routeThread)!==String(active.id)){clearInterval(poll);if(activeThreadPoll===poll)activeThreadPoll=null;return}
       pollInFlight=true;
       try{const fresh=await api(`/inquiries/${active.id}/messages`);if(!isCurrentInbox())return;const newMessages=fresh.messages.filter(message=>Number(message.id)>latestId);if(!newMessages.length)return;
-        const box=$('#chat-messages');if(!box)return;box.querySelector('.chat-empty')?.remove();box.insertAdjacentHTML('beforeend',newMessages.map(message=>chatMessageHTML(message,fresh.me)).join(''));latestId=Math.max(...newMessages.map(message=>Number(message.id)));
+        const box=$('#chat-messages');if(!box)return;const wasNearBottom=box.scrollHeight-box.scrollTop-box.clientHeight<80;box.querySelector('.chat-empty')?.remove();newMessages.forEach(message=>messageIndex.set(String(message.id),message));box.insertAdjacentHTML('beforeend',newMessages.map(message=>chatMessageHTML(message,fresh.me)).join(''));latestId=Math.max(...newMessages.map(message=>Number(message.id)));
         if(newMessages.some(message=>/\b(deposit|transfer|send money|pay before|advance fee|reservation fee|account number)\b/i.test(message.body))&&!$('.safety-banner'))box.insertAdjacentHTML('beforebegin','<div class=safety-banner><strong>Payment safety:</strong> Never send money before viewing and verifying a property.</div>');
-        box.scrollTop=box.scrollHeight;
-        box.querySelectorAll('[data-report]:not([data-report-bound])').forEach(button=>{button.dataset.reportBound='true';button.onclick=async()=>{if(!await askConfirm('Report this message for admin review?','Report message'))return;try{await api(`/messages/${button.dataset.report}/report`,{method:'POST',body:{reason:'Possible scam or suspicious payment request'}});button.textContent='Reported';button.disabled=true;notify('Message reported for review.','success')}catch(error){notify(error.message,'error')}}});
+        if(wasNearBottom)box.scrollTop=box.scrollHeight;
       }catch{}finally{pollInFlight=false}
     },7000);
     activeThreadPoll=poll;
@@ -370,7 +415,7 @@ async function route(){
   };
   if(document.startViewTransition&&!matchMedia('(prefers-reduced-motion: reduce)').matches){let resolveRender;const pending=new Promise(resolve=>{resolveRender=resolve});document.startViewTransition(()=>{resolveRender(render())});await pending}else await render();
 }
-document.addEventListener('click',e=>{if(e.target.closest('#out')){e.preventDefault();api('/auth/logout',{method:'POST',body:{}}).catch(()=>{}).finally(()=>{localStorage.removeItem('t');localStorage.removeItem('u');user=null;location.hash='#/';route()})}});
+document.addEventListener('click',e=>{document.querySelectorAll('.chat-more-actions[open]').forEach(menu=>{if(!menu.contains(e.target))menu.open=false});if(e.target.closest('#out')){e.preventDefault();api('/auth/logout',{method:'POST',body:{}}).catch(()=>{}).finally(()=>{sessionStorage.removeItem('t');sessionStorage.removeItem('u');user=null;location.hash='#/';route()})}});
 addEventListener('hashchange',route);
 fetch('/api/config').then(r=>r.json()).then(c=>{cur=c.currency;config={...config,...c}}).finally(route);
 if('serviceWorker' in navigator)addEventListener('load',()=>navigator.serviceWorker.register('/sw.js').catch(()=>{}));

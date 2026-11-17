@@ -1,6 +1,6 @@
 # CRIB
 
-CRIB is a rental marketplace for direct tenant-to-landlord contact. The frontend is a vanilla JavaScript single-page app in `public/`; Express serves the app and API from `server/`. PostgreSQL stores application data. Cloudinary stores listing media and private verification documents.
+CRIB is a rental marketplace for direct tenant-to-landlord contact. The frontend is a vanilla JavaScript single-page app in `public/`; Express serves the app and API from `server/`. PostgreSQL stores application data. Listing photos use Cloudinary by default, with a local-storage fallback; private verification documents remain in Cloudinary.
 
 ## Local setup
 
@@ -12,7 +12,7 @@ Requirements: Node.js 20+, npm, and a PostgreSQL database.
 4. Start CRIB with `npm start`; open `http://localhost:3000`.
 5. Run the API and helper tests with `npm test`.
 
-The migration command is safe to run more than once on an existing CRIB PostgreSQL schema. `DATABASE_SSL=true` enables PostgreSQL TLS; leave it `false` for local PostgreSQL.
+The migration command is safe to run more than once on an existing CRIB PostgreSQL schema and adds the message reply reference used by chat replies. `DATABASE_SSL=true` enables PostgreSQL TLS; leave it `false` for local PostgreSQL. For local photo testing, set `STORAGE=local`; uploaded images are served from `/uploads/`. Local storage is for development only because most hosting platforms remove local files during redeploys. Use Cloudinary or persistent S3-compatible storage in production.
 
 ## Environment variables
 
@@ -24,7 +24,8 @@ The migration command is safe to run more than once on an existing CRIB PostgreS
 | `DATABASE_URL` | PostgreSQL connection string. |
 | `DATABASE_SSL` | Set to `true` to enable TLS for PostgreSQL. |
 | `CURRENCY` | Display currency; defaults to `NGN`. |
-| `CLOUDINARY_URL` | Cloudinary connection string for listing media and private verification files. |
+| `CLOUDINARY_URL` | Cloudinary connection string for listing photos, walkthrough videos, and private verification files. |
+| `STORAGE` | Set to `local` to store listing photos in `uploads/`; otherwise Cloudinary is tried first and local storage is used if Cloudinary is unset, fails, or times out. |
 | `RESEND_API_KEY` | Resend API key for password reset and conversation email. |
 | `EMAIL_FROM` | Verified sender address used by Resend. |
 | `PUBLIC_URL` | Public CRIB origin used to build password reset links. |
@@ -34,7 +35,7 @@ The migration command is safe to run more than once on an existing CRIB PostgreS
 | `ALERT_WEBHOOK_URL` | Optional delivery endpoint for saved-search match alerts. |
 | `ALERT_WEBHOOK_SECRET` | Optional shared secret sent with saved-search webhook requests. |
 
-Never commit `.env` or paste credentials into issue reports. Configure Cloudinary with an account URL, Resend with a verified sender, and Sentry only if error monitoring is wanted.
+Never commit `.env` or paste credentials into issue reports. Configure Cloudinary with an account URL, Resend with a verified sender, and Sentry only if error monitoring is wanted. Local photo files are excluded from Git and Docker build contexts.
 
 ## Database migrations and admin access
 
@@ -50,7 +51,7 @@ That account can then sign in normally and open `#/admin`. Verification document
 
 ## Deployment
 
-All hosts need a PostgreSQL database and these secrets/configuration values: `DATABASE_URL`, `JWT_SECRET`, and `NODE_ENV=production`. Add `DATABASE_SSL=true` when the database provider requires TLS. Add `CLOUDINARY_URL` to enable photo and proof uploads; add `RESEND_API_KEY`, `EMAIL_FROM`, and `PUBLIC_URL` to enable password-reset and conversation emails.
+All hosts need a PostgreSQL database and these secrets/configuration values: `DATABASE_URL`, `JWT_SECRET`, and `NODE_ENV=production`. Add `DATABASE_SSL=true` when the database provider requires TLS. Set `STORAGE=cloudinary` and configure `CLOUDINARY_URL` for durable listing photos, walkthrough videos, and proof uploads; add `RESEND_API_KEY`, `EMAIL_FROM`, and `PUBLIC_URL` to enable password-reset and conversation emails. Do not use local photo storage in production because redeploys may erase uploaded files. S3-compatible storage is also suitable for production when an S3 adapter is configured.
 
 ### Render
 
@@ -79,7 +80,7 @@ Caddy provisions HTTPS when DNS and firewall settings allow it. Back up PostgreS
 
 ## Existing local SQLite data
 
-New deployments use PostgreSQL. The old local `crib.db` and `uploads/` files are not modified by the app or migration command. Export and migrate them separately before removing those files; listing image URLs that point to local `/uploads/` need to be uploaded to Cloudinary and updated as part of that transfer.
+New deployments use PostgreSQL. The old local `crib.db` is not modified by the app or migration command. Existing listing image URLs that point to local `/uploads/` files need to remain on the same persistent storage or be migrated to Cloudinary and updated as part of that transfer.
 
 ## Security and operational notes
 

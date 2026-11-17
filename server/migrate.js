@@ -17,6 +17,8 @@ const pool = new Pool({
   try {
     const schema = fs.readFileSync(path.join(__dirname, 'schema.sql'), 'utf8');
     await pool.query(schema);
+    await pool.query('ALTER TABLE messages ADD COLUMN IF NOT EXISTS reply_to_id INTEGER REFERENCES messages(id) ON DELETE SET NULL');
+    await pool.query('ALTER TABLE messages ADD COLUMN IF NOT EXISTS edited_at TIMESTAMPTZ');
     console.log('CRIB PostgreSQL schema is up to date.');
   } catch (error) {
     console.error('Database migration failed:', error.message);

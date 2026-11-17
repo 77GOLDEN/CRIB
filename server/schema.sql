@@ -48,17 +48,15 @@ CREATE TABLE IF NOT EXISTS messages (
   inquiry_id INTEGER NOT NULL REFERENCES inquiries(id) ON DELETE CASCADE,
   sender_id INTEGER NOT NULL REFERENCES users(id),
   body TEXT NOT NULL,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-CREATE TABLE IF NOT EXISTS landlord_reviews (
-  id SERIAL PRIMARY KEY,
-  landlord_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  tenant_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  rating INTEGER NOT NULL CHECK (rating BETWEEN 1 AND 5),
-  comment TEXT NOT NULL DEFAULT '',
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-  UNIQUE(landlord_id, tenant_id)
+  reply_to_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+  edited_at TIMESTAMPTZ
+);
+CREATE TABLE IF NOT EXISTS message_edits (
+  id SERIAL PRIMARY KEY,
+  message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+  body TEXT NOT NULL,
+  edited_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE TABLE IF NOT EXISTS verification_submissions (
   id SERIAL PRIMARY KEY,

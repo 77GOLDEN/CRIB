@@ -48,7 +48,7 @@ test('registration, login, role protections, listing validation, and rate header
   assert.ok(page.headers['ratelimit-policy'] || page.headers['ratelimit']);
   assert.equal(page.body.total, 1);
   assert.equal(page.body.listings.length, 1);
-  await landlord.get('/api/admin/verifications').expect(403);
+  await landlord.get('/api/admin/landlords').expect(403);
 
   const tenant = request.agent(app);
   await tenant.post('/api/auth/register').set(csrf).send({ name: 'Tenant One', email: 'tenant@example.com', password: 'password123', role: 'tenant' }).expect(200);
@@ -56,6 +56,25 @@ test('registration, login, role protections, listing validation, and rate header
   const inquiry = await tenant.post(`/api/listings/${listingId}/inquiries`).set(csrf).send({ body: 'Can I see the flat?' });
   assert.equal(inquiry.status, 200, JSON.stringify(inquiry.body));
   await landlord.post(`/api/inquiries/${inquiry.body.id}/messages`).set(csrf).send({ body: 'Yes, let us arrange a viewing.' }).expect(200);
+  const threadBeforeReply = await tenant.get(`/api/inquiries/${inquiry.body.id}/messages`).expect(200);
+  const quotedMessage = threadBeforeReply.body.messages[0];
+  await tenant.post(`/api/inquiries/${inquiry.body.id}/messages`).set(csrf).send({ body: 'I am replying to that message.', reply_to_id: quotedMessage.id }).expect(200);
+  const threadAfterReply = await landlord.get(`/api/inquiries/${inquiry.body.id}/messages`).expect(200);
+  const savedReply = threadAfterReply.body.messages.find(message => message.body === 'I am replying to that message.');
+  assert.equal(Number(savedReply.reply_to_id), Number(quotedMessage.id));
+  assert.equal(savedReply.reply_body, quotedMessage.body);
+  assert.equal(savedReply.reply_sender, quotedMessage.sender);
+  await tenant.post(`/api/inquiries/${inquiry.body.id}/messages`).set(csrf).send({ body: 'Invalid target', reply_to_id: 999999 }).expect(400);
+  const edited = await tenant.patch(`/api/messages/${quotedMessage.id}`).set(csrf).send({ body: 'Edited inquiry message' }).expect(200);
+  assert.equal(edited.body.body, 'Edited inquiry message');
+  assert.ok(edited.body.edited_at);
+  const versions = await db.q('SELECT body FROM message_edits WHERE message_id=$1 ORDER BY id', [quotedMessage.id]);
+  assert.deepEqual(versions.map(row => row.body), ['Can I see the flat?']);
+  await landlord.patch(`/api/messages/${quotedMessage.id}`).set(csrf).send({ body: 'Not mine to edit' }).expect(404);
+  await db.q('UPDATE messages SET created_at=$1 WHERE id=$2', [new Date(Date.now() - 11 * 60 * 1000), quotedMessage.id]);
+  await tenant.patch(`/api/messages/${quotedMessage.id}`).set(csrf).send({ body: 'Too late to change' }).expect(403);
+  await tenant.post(`/api/messages/${quotedMessage.id}/report`).set(csrf).send({ reason: 'Testing the edit lock' }).expect(200);
+  await tenant.patch(`/api/messages/${quotedMessage.id}`).set(csrf).send({ body: 'Change while reported' }).expect(409);
   const start = new Date(Date.now() + 24 * 60 * 60 * 1000);
   const end = new Date(start.getTime() + 60 * 60 * 1000);
   const slot = await landlord.post(`/api/listings/${listingId}/viewings`).set(csrf).send({ starts_at: start.toISOString(), ends_at: end.toISOString() }).expect(200);
@@ -71,6 +90,9 @@ test('registration, login, role protections, listing validation, and rate header
   await db.q("UPDATE users SET role='admin' WHERE email=$1", ['owner2@example.com']);
   const admin = request.agent(app);
   await admin.post('/api/auth/login').set(csrf).send({ email: 'owner2@example.com', password: 'password123' }).expect(200);
+  const messageReports = await admin.get('/api/admin/reports').expect(200);
+  assert.equal(messageReports.body.length, 1);
+  assert.deepEqual(messageReports.body[0].edits.map(edit => edit.body), ['Can I see the flat?']);
   await db.q("INSERT INTO verification_submissions(user_id,doc_type,file_path) VALUES($1,$2,$3)", [owner.id, 'title_document', JSON.stringify({ public_id: 'crib/private/test', format: 'pdf', resource_type: 'raw' })]);
   const pending = await admin.get('/api/admin/landlords?status=pending').expect(200);
   assert.equal(pending.body.length, 1);

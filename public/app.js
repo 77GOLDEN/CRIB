@@ -189,7 +189,7 @@ async function dash(){
   let own='',extras='';
   if(user.role==='landlord'){
     const [ls,metrics]=await Promise.all([api('/my/listings'),api('/my/landlord-metrics')]);
-    own=`<section class=feature-panel><h2>Agent fees avoided</h2><div class=landlord-score><strong>${money(metrics.estimated_agent_fees_avoided)}</strong><span>illustrative estimate across confirmed tenancies (${Math.round(metrics.agent_fee_rate*100)}% reference rate)</span></div><p>${config.listingFee?`Listing fee: ${money(config.listingFee)}.`:'CRIB listings are free.'} Configure fee settings in the server environment.</p></section><h2>My listings</h2><div class=tenancy-list>${ls.map(l=>`<article class=feature-item style="display:block"><div class=row><span><a href="#/listing/${l.id}"><b>${esc(l.title)}</b></a> <span class=mut>${money(l.price)} yearly</span> <span class=tag>${esc(l.status)}</span></span><span class=row><button class=ghost data-s="${l.id}:${l.status==='rented'?'available':'rented'}">Mark ${l.status==='rented'?'available':'rented'}</button><button class=danger data-d="${l.id}">Delete</button></span></div><form class=row data-slot-form="${l.id}" style="margin-top:12px"><input name=starts_at type=datetime-local required aria-label="Viewing start"><input name=ends_at type=datetime-local required aria-label="Viewing end"><button>Publish viewing time</button></form></article>`).join('')||'<p class=mut>No listings yet. <a href="#/new">List your first property</a>.</p>'}</div>`;
+    own=`<section class=feature-panel><h2>Agent fees avoided</h2><div class=landlord-score><strong>${money(metrics.estimated_agent_fees_avoided)}</strong><span>illustrative estimate across confirmed tenancies (${Math.round(metrics.agent_fee_rate*100)}% reference rate)</span></div><p>${config.listingFee?`Listing fee: ${money(config.listingFee)}.`:'CRIB listings are free.'} Configure fee settings in the server environment.</p></section><h2>My listings</h2><div class=tenancy-list>${ls.map(l=>`<article class=feature-item style="display:block"><div class=row><span><a href="#/listing/${l.id}"><b>${esc(l.title)}</b></a> <span class=mut>${money(l.price)} yearly</span> <span class=tag>${esc(l.status)}</span></span><span class=row><a class="ghost btn" href="#/edit/${l.id}">Edit</a><button class=ghost data-s="${l.id}:${l.status==='rented'?'available':'rented'}">Mark ${l.status==='rented'?'available':'rented'}</button><button class=danger data-d="${l.id}">Delete</button></span></div><form class=row data-slot-form="${l.id}" style="margin-top:12px"><input name=starts_at type=datetime-local required aria-label="Viewing start"><input name=ends_at type=datetime-local required aria-label="Viewing end"><button>Publish viewing time</button></form></article>`).join('')||'<p class=mut>No listings yet. <a href="#/new">List your first property</a>.</p>'}</div>`;
     const viewingRows=await api('/my/viewings');extras=`<section class=feature-panel><h2>Viewing bookings</h2><div class=slot-list>${viewingRows.map(v=>`<div class=slot-item><span><strong>${esc(v.title)} | ${esc(new Date(v.starts_at).toLocaleString())}</strong><small>${v.tenant?`Booked by ${esc(v.tenant)}`:'Open time'}</small></span>${v.booking_status==='booked'?'<span class=tag v>Booked</span>':''}</div>`).join('')||'<p class=mut>No viewing times yet.</p>'}</div></section>`;
   }else{
     const [fv,saved,alerts]=await Promise.all([api('/favorites'),api('/saved-searches'),api('/saved-searches/alerts')]);
@@ -276,16 +276,23 @@ async function compressListingPhotos(form){
   return data;
 }
 
-function newL(){
+async function newL(listingId){
   if(!user||user.role!=='landlord')return location.hash='#/login';
-  app.innerHTML=`<div class=panel><h2>List a property</h2><form id=n class=form style="margin-top:14px"><input name=title placeholder="Title, e.g. Spacious 2-bed flat" required>
-  <select name=type><option>Apartment<option>House<option>Room<option>Studio</select><div class=row><input name=city placeholder=City><input name=area placeholder=Area></div>
-  <div class=row><input id=rent-display name=price-display type=text inputmode=numeric autocomplete=off placeholder="Yearly rent" aria-label="Yearly rent" required><input id=rent-value name=price type=hidden><input name=bedrooms type=number min=0 placeholder=Bedrooms><input name=bathrooms type=number min=0 placeholder=Bathrooms></div>
-  <details class=advanced-filters open><summary>Everyday details and map location</summary><div class=advanced-filter-grid><input name=power placeholder="Power supply, e.g. grid hours"><input name=water placeholder="Water source"><input name=internet placeholder="Internet options"><input name=security placeholder="Security details"><input name=flooding placeholder="Flooding history"><input name=noise placeholder="Noise level"><div class=location-tools><button type=button class=ghost id=use-current-location>Use this device's location</button><span id=location-status class=mut aria-live=polite>Stand at the property to fill its coordinates, or enter them manually. Location access requires permission and HTTPS or localhost.</span></div><input name=latitude type=number step=any placeholder="Latitude for map"><input name=longitude type=number step=any placeholder="Longitude for map"></div></details>
-  <textarea name=description rows=5 placeholder="Describe the property, rules, and what’s included"></textarea>
+  const existing=listingId?await api('/listings/'+listingId):null;
+  if(existing&&String(existing.landlord_id)!==String(user.id))return location.hash='#/dash';
+  const val=(key,fallback='')=>esc(existing&&existing[key]!=null?existing[key]:fallback);
+  const detail=key=>esc(existing?.details?.[key]||'');
+  const initialRent=existing?Number(existing.price).toLocaleString('en-US'):'';
+  let keptImages=[...(existing?.images||[])],keptVideos=[...(existing?.videos||[])];
+  app.innerHTML=`<div class=panel><h2>${existing?'Edit listing':'List a property'}</h2><form id=n class=form style="margin-top:14px"><input name=title placeholder="Title, e.g. Spacious 2-bed flat" required value="${val('title')}">
+  <select name=type>${['Apartment','House','Room','Studio'].map(option=>`<option${existing?.type===option?' selected':''}>${option}</option>`).join('')}</select><div class=row><input name=city placeholder=City value="${val('city')}"><input name=area placeholder=Area value="${val('area')}"></div>
+  <div class=row><input id=rent-display name=price-display type=text inputmode=numeric autocomplete=off placeholder="Yearly rent" aria-label="Yearly rent" required value="${initialRent}"><input id=rent-value name=price type=hidden value="${existing?Number(existing.price):''}"><input name=bedrooms type=number min=0 placeholder=Bedrooms value="${existing?existing.bedrooms:''}"><input name=bathrooms type=number min=0 placeholder=Bathrooms value="${existing?existing.bathrooms:''}"></div>
+  <details class=advanced-filters open><summary>Everyday details and map location</summary><div class=advanced-filter-grid><input name=power placeholder="Power supply, e.g. grid hours" value="${detail('power')}"><input name=water placeholder="Water source" value="${detail('water')}"><input name=internet placeholder="Internet options" value="${detail('internet')}"><input name=security placeholder="Security details" value="${detail('security')}"><input name=flooding placeholder="Flooding history" value="${detail('flooding')}"><input name=noise placeholder="Noise level" value="${detail('noise')}"><div class=location-tools><button type=button class=ghost id=use-current-location>Use this device's location</button><span id=location-status class=mut aria-live=polite>Stand at the property to fill its coordinates, or enter them manually. Location access requires permission and HTTPS or localhost.</span></div><input name=latitude type=number step=any placeholder="Latitude for map" value="${existing?.latitude??''}"><input name=longitude type=number step=any placeholder="Longitude for map" value="${existing?.longitude??''}"></div></details>
+  <textarea name=description rows=5 placeholder="Describe the property, rules, and what’s included">${esc(existing?.description||'')}</textarea>
+  ${existing?'<div id=existing-media class=upload-previews aria-live=polite></div>':''}
   <label>Photos (up to 6; compressed for faster uploads)<br><input name=images type=file accept="image/jpeg,image/png,image/webp" multiple><span class=mut>Choose up to six property photos.</span></label><div id=image-previews class=upload-previews aria-live=polite></div>
   <label>Video walkthrough (one MP4 or WebM, up to 50 MB)<br><input name=videos type=file accept="video/mp4,video/webm"></label>
-  <p class=mut>${config.listingFee>0?`Listing fee: ${money(config.listingFee)} per property.`:'Listings are free to publish.'}</p><button>Publish listing</button><div id=e class=err></div></form></div>`;
+  <p class=mut>${config.listingFee>0?`Listing fee: ${money(config.listingFee)} per property.`:'Listings are free to publish.'}</p><button>${existing?'Save changes':'Publish listing'}</button><div id=e class=err></div></form></div>`;
   const locationButton=$('#use-current-location'),locationStatus=$('#location-status');
   locationButton.onclick=()=>{
     if(!navigator.geolocation){locationStatus.textContent='Location is not supported by this browser. Enter the coordinates manually.';return}
@@ -306,7 +313,23 @@ function newL(){
     const transfer=new DataTransfer();selectedImages.forEach(file=>transfer.items.add(file));imageInput.files=transfer.files;
     preview.querySelectorAll('[data-remove-image]').forEach(button=>button.onclick=()=>{selectedImages.splice(Number(button.dataset.removeImage),1);drawPreviews()})};
   imageInput.onchange=()=>{selectedImages=[...imageInput.files].slice(0,6);if(imageInput.files.length>6)notify('Choose no more than six images. The first six are selected.','info');drawPreviews()};
-  $('#n').onsubmit=async e=>{e.preventDefault();const submit=e.target.querySelector('button');submit.disabled=true;submit.textContent='Publishing...';try{const body=await compressListingPhotos(e.target),r=await api('/listings',{method:'POST',body});location.hash='#/listing/'+r.id}catch(x){$('#e').textContent=x.message;submit.disabled=false;submit.textContent='Publish listing'}}}
+  const media=$('#existing-media');
+  const drawExisting=()=>{if(!media)return;media.innerHTML=`${keptImages.map((url,index)=>`<figure class=upload-preview><img src="${esc(url)}" alt="Current photo ${index+1}"><figcaption>Current photo</figcaption><button type=button class=ghost data-drop-image="${index}">Remove</button></figure>`).join('')}${keptVideos.map((url,index)=>`<figure class=upload-preview><video src="${esc(url)}" controls preload=metadata aria-label="Current walkthrough"></video><figcaption>Current walkthrough</figcaption><button type=button class=ghost data-drop-video="${index}">Remove</button></figure>`).join('')}`;
+    media.querySelectorAll('[data-drop-image]').forEach(button=>button.onclick=()=>{keptImages.splice(Number(button.dataset.dropImage),1);drawExisting()});
+    media.querySelectorAll('[data-drop-video]').forEach(button=>button.onclick=()=>{keptVideos.splice(Number(button.dataset.dropVideo),1);drawExisting()});};
+  drawExisting();
+  $('#n').onsubmit=async e=>{
+    e.preventDefault();
+    const submit=e.target.querySelector('button'),label=existing?'Save changes':'Publish listing';
+    submit.disabled=true;submit.textContent=existing?'Saving...':'Publishing...';
+    try{
+      const body=await compressListingPhotos(e.target),replacingVideo=body.getAll('videos').some(file=>file.size);
+      body.append('keep_images',JSON.stringify(keptImages));
+      body.append('keep_videos',JSON.stringify(replacingVideo?[]:keptVideos));
+      const result=await api(existing?'/listings/'+existing.id:'/listings',{method:existing?'PATCH':'POST',body});
+      location.hash='#/listing/'+(existing?existing.id:result.id);
+    }catch(x){$('#e').textContent=x.message;submit.disabled=false;submit.textContent=label}
+  }}
 
 const messageDate=value=>{if(!value)return null;const raw=String(value).trim(),naive=raw.match(/^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2}(?:\.\d+)?)$/),date=new Date(naive?`${naive[1]}T${naive[2]}Z`:raw);return Number.isNaN(date.getTime())?null:date};
 const EDIT_WINDOW_MS=10*60*1000;
@@ -400,7 +423,7 @@ async function inbox(id){
   }
 }
 
-const routes=[[/^#\/listing\/(\d+)$/,listing],[/^#\/login$/,login],[/^#\/forgot-password$/,forgotPasswordPage],[/^#\/reset-password(?:\?.*)?$/,resetPasswordPage],[/^#\/terms$/,()=>legalPage('terms')],[/^#\/privacy$/,()=>legalPage('privacy')],[/^#\/profile(?:\/(\d+))?$/,profile],[/^#\/dash$/,dash],[/^#\/inbox(?:\/(list|\d+))?$/,inbox],[/^#\/tenancies(?:\/(\d+))?$/,tenancies],[/^#\/roommates$/,roommates],[/^#\/admin$/,adminPage],[/^#\/new$/,newL],[/^#\/thread\/(\d+)$/,inbox]];
+const routes=[[/^#\/listing\/(\d+)$/,listing],[/^#\/login$/,login],[/^#\/forgot-password$/,forgotPasswordPage],[/^#\/reset-password(?:\?.*)?$/,resetPasswordPage],[/^#\/terms$/,()=>legalPage('terms')],[/^#\/privacy$/,()=>legalPage('privacy')],[/^#\/profile(?:\/(\d+))?$/,profile],[/^#\/dash$/,dash],[/^#\/inbox(?:\/(list|\d+))?$/,inbox],[/^#\/tenancies(?:\/(\d+))?$/,tenancies],[/^#\/roommates$/,roommates],[/^#\/admin$/,adminPage],[/^#\/new$/,newL],[/^#\/edit\/(\d+)$/,newL],[/^#\/thread\/(\d+)$/,inbox]];
 function showRouteSkeleton(view){
   app.setAttribute('aria-busy','true');
   if(view==='inbox')app.innerHTML='<section class="inbox-shell skeleton-shell"><aside class=inbox-side><div class=inbox-side-head><div class="skeleton skeleton-line"></div></div><div class=inbox-items>'+Array.from({length:5},()=>'<div class="inbox-item"><span class="skeleton inbox-avatar"></span><span class=inbox-copy><span class="skeleton skeleton-line"></span><span class="skeleton skeleton-line short"></span></span></div>').join('')+'</div></aside><section class=inbox-chat><div class=chat-head><div class="skeleton inbox-avatar"></div><div class="skeleton skeleton-line"></div></div><div class=chat-messages>'+Array.from({length:4},()=>'<div class="skeleton chat-skeleton-bubble"></div>').join('')+'</div></section></section>';

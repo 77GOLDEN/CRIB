@@ -12,7 +12,7 @@ Requirements: Node.js 20+, npm, and a PostgreSQL database.
 4. Start CRIB with `npm start`; open `http://localhost:3000`.
 5. Run the API and helper tests with `npm test`.
 
-The migration command is safe to run more than once on an existing CRIB PostgreSQL schema and adds the message reply reference used by chat replies. `DATABASE_SSL=true` enables PostgreSQL TLS; leave it `false` for local PostgreSQL. For local photo testing, set `STORAGE=local`; uploaded images are served from `/uploads/`. Local storage is for development only because most hosting platforms remove local files during redeploys. Use Cloudinary or persistent S3-compatible storage in production.
+The migration command is safe to run more than once on an existing CRIB PostgreSQL schema and adds the message reply reference used by chat replies. `DATABASE_SSL=true` enables PostgreSQL TLS; leave it `false` for local PostgreSQL. For local photo and video testing, set `STORAGE=local`; uploaded media is served from `/uploads/`. Local storage is for development only because most hosting platforms remove local files during redeploys. Use Cloudinary or persistent S3-compatible storage in production.
 
 ## Environment variables
 
@@ -25,7 +25,7 @@ The migration command is safe to run more than once on an existing CRIB PostgreS
 | `DATABASE_SSL` | Set to `true` to enable TLS for PostgreSQL. |
 | `CURRENCY` | Display currency; defaults to `NGN`. |
 | `CLOUDINARY_URL` | Cloudinary connection string for listing photos, walkthrough videos, and private verification files. |
-| `STORAGE` | Set to `local` to store listing photos in `uploads/`; otherwise Cloudinary is tried first and local storage is used if Cloudinary is unset, fails, or times out. |
+| `STORAGE` | Set to `local` to store listing photos and walkthrough videos in `uploads/`; otherwise Cloudinary is tried first and local storage is used if Cloudinary is unset, fails, or times out. |
 | `RESEND_API_KEY` | Resend API key for password reset and conversation email. |
 | `EMAIL_FROM` | Verified sender address used by Resend. |
 | `PUBLIC_URL` | Public CRIB origin used to build password reset links. |
@@ -35,7 +35,7 @@ The migration command is safe to run more than once on an existing CRIB PostgreS
 | `ALERT_WEBHOOK_URL` | Optional delivery endpoint for saved-search match alerts. |
 | `ALERT_WEBHOOK_SECRET` | Optional shared secret sent with saved-search webhook requests. |
 
-Never commit `.env` or paste credentials into issue reports. Configure Cloudinary with an account URL, Resend with a verified sender, and Sentry only if error monitoring is wanted. Local photo files are excluded from Git and Docker build contexts.
+Never commit `.env` or paste credentials into issue reports. Configure Cloudinary with an account URL, Resend with a verified sender, and Sentry only if error monitoring is wanted. Local media files are excluded from Git and Docker build contexts.
 
 ## Database migrations and admin access
 

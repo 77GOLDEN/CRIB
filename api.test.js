@@ -9,6 +9,7 @@ const request = require('supertest');
 process.env.DATABASE_URL = process.env.DATABASE_URL || 'postgres://crib:test@localhost:5432/crib_test';
 process.env.JWT_SECRET = 'test-secret-with-more-than-thirty-two-characters';
 process.env.NODE_ENV = 'test';
+process.env.STORAGE = 'local';
 const memoryDb = newDb({ autoCreateForeignKeyIndices: true });
 memoryDb.public.none(fs.readFileSync(path.join(__dirname, 'server', 'schema.sql'), 'utf8'));
 const { Pool } = memoryDb.adapters.createPg();
@@ -49,6 +50,34 @@ test('registration, login, role protections, listing validation, and rate header
   assert.equal(page.body.total, 1);
   assert.equal(page.body.listings.length, 1);
   await landlord.get('/api/admin/landlords').expect(403);
+
+  const oversizedPhoto = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(5 * 1024 * 1024)]);
+  await landlord.post('/api/listings').set(csrf).field('title', 'Huge photo home').field('price', '450000')
+    .attach('images', oversizedPhoto, 'big.jpg').expect(400);
+  const photos = Array.from({ length: 6 }, () => Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(256)]));
+  const largeVideo = Buffer.concat([Buffer.from([0x1a, 0x45, 0xdf, 0xa3]), Buffer.alloc(6 * 1024 * 1024)]);
+  const fullForm = landlord.post('/api/listings').set(csrf).field('title', 'Full media listing').field('price', '520000').field('city', 'Lagos').field('area', 'Yaba');
+  photos.forEach((photo, index) => fullForm.attach('images', photo, `photo-${index}.jpg`));
+  const fullUpload = await fullForm.attach('videos', largeVideo, { filename: 'walk.webm', contentType: 'video/webm' }).expect(200);
+  const fullListing = await request(app).get(`/api/listings/${fullUpload.body.id}`).expect(200);
+  assert.equal(fullListing.body.images.length, 6);
+  assert.equal(fullListing.body.videos.length, 1);
+  assert.match(fullListing.body.videos[0], /^\/uploads\/[0-9a-f-]+\.webm$/);
+
+  const editedResponse = await landlord.patch(`/api/listings/${fullUpload.body.id}`).set(csrf)
+    .field('title', 'Renamed media listing').field('price', '530000')
+    .field('keep_images', JSON.stringify(fullListing.body.images.slice(0, 2))).expect(200);
+  assert.equal(editedResponse.body.id, fullUpload.body.id);
+  const editedListing = await request(app).get(`/api/listings/${fullUpload.body.id}`).expect(200);
+  assert.equal(editedListing.body.title, 'Renamed media listing');
+  assert.equal(editedListing.body.price, 530000);
+  assert.equal(editedListing.body.images.length, 2);
+  assert.equal(editedListing.body.videos.length, 1);
+  await secondLandlord.patch(`/api/listings/${fullUpload.body.id}`).set(csrf)
+    .field('title', 'Not my listing').field('price', '400000').expect(404);
+
+  [...fullListing.body.images, ...fullListing.body.videos].forEach(url => fs.unlinkSync(path.join(__dirname, url)));
+  await landlord.delete(`/api/listings/${fullUpload.body.id}`).set(csrf).expect(200);
 
   const tenant = request.agent(app);
   await tenant.post('/api/auth/register').set(csrf).send({ name: 'Tenant One', email: 'tenant@example.com', password: 'password123', role: 'tenant' }).expect(200);

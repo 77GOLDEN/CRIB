@@ -12,7 +12,7 @@ const { Resend } = require('resend');
 const resend = process.env.RESEND_API_KEY ? new Resend(process.env.RESEND_API_KEY) : null;
 if (process.env.SENTRY_DSN) Sentry.init({ dsn: process.env.SENTRY_DSN, environment: process.env.NODE_ENV || 'development', sendDefaultPii: false });
 const { matchesFilters, sortOrder, uploadSignatureMatches } = require('./helpers');
-const { saveImage } = require('./storage');
+const { saveImage, saveVideo } = require('./storage');
 
 const SECRET = process.env.JWT_SECRET;
 if (process.env.NODE_ENV === 'production' && (!SECRET || SECRET.length < 32)) {
@@ -27,7 +27,7 @@ const imageMimes = /^image\/(jpeg|png|webp)$/;
 const videoMimes = /^video\/(mp4|webm)$/;
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 5 * 1024 * 1024, files: 6 },
+  limits: { fileSize: 50 * 1024 * 1024, files: 7 },
   fileFilter: (req, file, cb) => imageMimes.test(file.mimetype) || videoMimes.test(file.mimetype)
     ? cb(null, true) : cb(new multer.MulterError('LIMIT_UNEXPECTED_FILE', file.fieldname)),
 });
@@ -134,6 +134,8 @@ const validateUploadedFiles = (req, res, next) => {
   const imageExtensions = new Set(['.jpg', '.jpeg', '.png', '.webp']);
   if (imageFiles.some(file => !imageExtensions.has(path.extname(file.originalname || '').toLowerCase())))
     return res.status(400).json({ error: 'Photos must use a .jpg, .jpeg, .png, or .webp filename.' });
+  if (imageFiles.some(file => file.size > 5 * 1024 * 1024))
+    return res.status(400).json({ error: 'Each photo must be 5 MB or smaller.' });
   let invalid = false;
   for (const file of files) {
     const header = file.buffer.subarray(0, 16);
@@ -406,13 +408,36 @@ app.post('/api/listings', auth('landlord'), upload.fields([{ name: 'images', max
   const b = parsed.data;
   const files = req.files || {};
   const imgs = await Promise.all((files.images || []).map(file => saveImage(file.buffer, file.originalname)));
-  const videos = await Promise.all((files.videos || []).map(async file => (await uploadToCloudinary(file, { folder: 'crib', resource_type: 'video' })).secure_url));
+  const videos = await Promise.all((files.videos || []).map(file => saveVideo(file.buffer, file.originalname)));
   const details = Object.fromEntries(['power','water','internet','security','flooding','noise'].map(k => [k, String(b[k] || '').trim().slice(0,160)]));
   const lat = b.latitude === '' ? null : Number(b.latitude), lng = b.longitude === '' ? null : Number(b.longitude);
   const r = (await query(`INSERT INTO listings(landlord_id,title,description,type,city,area,price,bedrooms,bathrooms,images,details_json,videos_json,latitude,longitude)
     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)` + ' RETURNING id', [req.user.id, b.title, b.description || '', b.type || 'Apartment', b.city || '', b.area || '', +b.price, +b.bedrooms || 1, +b.bathrooms || 1, JSON.stringify(imgs), JSON.stringify(details), JSON.stringify(videos), Number.isFinite(lat)?lat:null, Number.isFinite(lng)?lng:null]));
   await notifyListingMatches({id:r.lastInsertRowid,title:b.title,description:b.description||'',price:+b.price,city:b.city||'',area:b.area||'',type:b.type||'Apartment',bedrooms:+b.bedrooms||1,details});
   res.json({ id: r.lastInsertRowid });
+}));
+app.patch('/api/listings/:id', auth('landlord'), upload.fields([{ name: 'images', maxCount: 6 }, { name: 'videos', maxCount: 1 }]), validateUploadedFiles, wrap(async (req, res) => {
+  const parsed = listingSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Check the property details.' });
+  const existing = ((await query('SELECT images,videos_json FROM listings WHERE id=$1 AND landlord_id=$2', [req.params.id, req.user.id]))[0]);
+  if (!existing) return res.status(404).json({ error: 'Listing not found' });
+  const files = req.files || {}, b = parsed.data;
+  const currentImages = jsonValue(existing.images, []), currentVideos = jsonValue(existing.videos_json, []);
+  const keep = (value, current) => {
+    try { const chosen = JSON.parse(value); return Array.isArray(chosen) ? current.filter(url => chosen.includes(url)) : current; }
+    catch { return current; }
+  };
+  const keptImages = keep(req.body.keep_images, currentImages), keptVideos = keep(req.body.keep_videos, currentVideos);
+  const newImages = files.images || [], newVideos = files.videos || [];
+  if (keptImages.length + newImages.length > 6 || keptVideos.length + newVideos.length > 1)
+    return res.status(400).json({ error: 'A listing can have up to six photos and one video.' });
+  const imgs = [...keptImages, ...(await Promise.all(newImages.map(file => saveImage(file.buffer, file.originalname))))];
+  const videos = [...keptVideos, ...(await Promise.all(newVideos.map(file => saveVideo(file.buffer, file.originalname))))];
+  const details = Object.fromEntries(['power','water','internet','security','flooding','noise'].map(k => [k, String(b[k] || '').trim().slice(0,160)]));
+  const lat = b.latitude === '' ? null : Number(b.latitude), lng = b.longitude === '' ? null : Number(b.longitude);
+  await query(`UPDATE listings SET title=$1,description=$2,type=$3,city=$4,area=$5,price=$6,bedrooms=$7,bathrooms=$8,images=$9,details_json=$10,videos_json=$11,latitude=$12,longitude=$13
+    WHERE id=$14 AND landlord_id=$15`, [b.title, b.description || '', b.type || 'Apartment', b.city || '', b.area || '', +b.price, +b.bedrooms || 1, +b.bathrooms || 1, JSON.stringify(imgs), JSON.stringify(details), JSON.stringify(videos), Number.isFinite(lat) ? lat : null, Number.isFinite(lng) ? lng : null, req.params.id, req.user.id]);
+  res.json({ id: Number(req.params.id) });
 }));
 app.patch('/api/listings/:id/status', auth('landlord'), wrap(async (req, res) => {
   const parsed = z.object({ status: z.enum(['available', 'rented']) }).safeParse(req.body);
@@ -658,7 +683,7 @@ app.patch('/api/roommates/:id/close', auth('tenant'), wrap(async (req,res) =>res
 app.use('/api', (q, res) => res.status(404).json({ error: 'Not found' }));
 app.use((error, req, res, next) => {
   if (error instanceof multer.MulterError) {
-    const message = error.code === 'LIMIT_FILE_SIZE' ? 'Each upload must be 5 MB or smaller.' : error.code === 'LIMIT_UNEXPECTED_FILE' ? 'Use JPEG, PNG, or WebP photos and MP4 or WebM walkthroughs. Upload up to six photos and one video.' : 'Upload up to six files.';
+    const message = error.code === 'LIMIT_FILE_SIZE' ? 'Each photo must be 5 MB or smaller and each video 50 MB or smaller.' : error.code === 'LIMIT_UNEXPECTED_FILE' ? 'Use JPEG, PNG, or WebP photos and MP4 or WebM walkthroughs. Upload up to six photos and one video.' : 'Upload up to six photos and one video.';
     return res.status(400).json({ error: message });
   }
   console.error('Unhandled request error:', error.name || 'Error', error.message || 'Unknown error');
